@@ -9,9 +9,12 @@ console that is already unlocked; nothing here unlocks one.
 checks of a first tour (files, streams, zlib, TCP and HTTP on loopback,
 `fetch`, DNS, a worker thread, WebAssembly, ES modules) and 12 of 12 of
 a second one (hashes, ciphers, signatures, WebCrypto, `Intl`, TLS, and
-an HTTPS request to the internet). It is not a usable Node yet: it
-cannot start other programs, arguments reach it through one file on the
-console, and no real package or test suite has run on it.
+an HTTPS request to the internet). It runs from a copy stored on the
+console, each job with its own arguments, and the TypeScript 5.9
+compiler runs on it. vitest runs a small TypeScript package's tests on
+it, one test thread at a time. It is not a usable Node yet: it cannot
+start other programs, a second test thread does not start next to the
+bundler, and no project of real size has run on it.
 
 It is the companion of [ps5-worker](https://github.com/fernandesyuri33/ps5-worker),
 which runs jobs on the console for agents on a PC and holds the probes
@@ -24,10 +27,12 @@ phase 7 of `ROADMAP.md` there).
 | --- | --- |
 | `kit/` | A compiler wrapper for the SDK (`bin/ps5-cc`, `bin/ps5-c++`), a replacement for the SDK's system call stubs, a stand-in `<malloc.h>`, and `configure-node.sh` |
 | `patches/libuv-1.51.0.patch` | Changes to libuv 1.51.0 (tag `v1.51.0`) |
-| `patches/node-24.11.1.patch` | Changes to the Node.js 24.11.1 source tree: the same libuv changes, two gyp files, five V8 files, and a `main` that reads its arguments from a file |
+| `patches/node-24.11.1.patch` | Changes to the Node.js 24.11.1 source tree: the same libuv changes, two gyp files, five V8 files, a `main` that reads its arguments from a file, and a smaller code range for worker threads |
 | `tests/libuv/` | How libuv's own tests were run on the console, the list that was run, and the verdict per test |
 | `samples/v8-hello/` | The first V8 program that ran on the console, how to build it, and its output |
-| `tests/node/` | Two tours of Node on the console (the basics; crypto, `Intl` and HTTPS), their results, and how a Node payload gets its arguments |
+| `tests/node/` | Two tours of Node on the console (the basics; crypto, `Intl` and HTTPS), their results, how a Node payload gets its arguments, and what was measured about worker threads, files and TypeScript |
+| `tests/vitest/` | A small TypeScript package with 51 vitest tests, the script that prepares its `node_modules` for the console, and what happened when it ran there |
+| `tools/` | `unpack.js` unpacks a `.tar` or `.tar.gz` with Node alone, which is how a whole directory gets to the console; `tree-hash.js` says whether it arrived whole |
 
 ## What was measured on the console
 
@@ -58,7 +63,17 @@ Firmware 14.10, SDK v0.50.
     V8 picks random hints up to 2^46, so the patch keeps them between
     32 and 64 GiB and retries without a hint (`platform-posix.cc`).
 - Node 24.11.1 runs: see `tests/node/README.md` for the checks, the
-  timings against a PC and what was left out on purpose.
+  timings against a PC and what was left out on purpose. From there
+  too:
+  - a run from the binary stored on the console takes 7 to 8 s, of
+    which 6.3 s pass before Node starts;
+  - with V8's default of 512 MiB of code range per isolate, the 12th
+    worker thread cannot start; the patch gives workers 128 MiB;
+  - on `/data`, creating a file costs about 7 ms and a directory 12 ms
+    (129 files per second unpacking a real `node_modules`), while
+    reading is as quick as on a PC;
+  - the TypeScript 5.9.3 compiler runs; TypeScript 7, a native program,
+    cannot.
 
 ## The system call stubs
 
@@ -156,12 +171,18 @@ Things learned on the way, so nobody has to learn them twice:
 
 ## Open questions
 
-- A real package with its tests: nothing from npm has run on the
-  console yet.
+- Why vitest gets one test thread only: next to the bundler's
+  WebAssembly build, two more worker threads fail to reserve their code
+  range, although sixteen start without it (`tests/vitest/README.md`).
+- A project of real size and with dependencies of its own: only a
+  51-test demo has run.
+- Where the 6.3 s before Node starts go, and whether a smaller ELF or a
+  different way of loading shortens them.
+- How much address space a payload may reserve, and what the console
+  counts against it.
 - How a Node.js on the console starts other programs. `execve` is
   refused, so stock `child_process` fails (tried once, see
   `tests/node/README.md`); `fork` and worker threads work.
-- Arguments and environment per job, instead of one file on the console.
 - A `node_modules` laid out with symbolic links (pnpm) cannot be copied
   to `/data` as it is.
 

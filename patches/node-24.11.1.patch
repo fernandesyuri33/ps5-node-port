@@ -652,17 +652,25 @@ index 31439d0..0fef172 100644
      FPrintF(stderr, "%s: %s\n", result->args().at(0), error);
    }
 diff --git a/src/node_main.cc b/src/node_main.cc
-index 3295121..af52859 100644
+index 3295121..2605a86 100644
 --- a/src/node_main.cc
 +++ b/src/node_main.cc
-@@ -90,6 +90,95 @@ int wmain(int argc, wchar_t* wargv[]) {
+@@ -90,6 +90,135 @@ int wmain(int argc, wchar_t* wargv[]) {
    // Now that conversion is done, we can finally start.
    return node::Start(argc, argv);
  }
 +#elif defined(__PROSPERO__)
 +// PS5 port. A payload is started with no arguments and no environment, so
-+// both come from a text file: one argument per line, in order. Lines that
-+// start with --ps5- are for this launcher and are not passed on:
++// both come from a text file: one argument per line, in order.
++//
++// The file is looked for in two places. First, the one the ps5-worker daemon
++// (0.8.0 or later) writes for this job alone: the job's standard output is
++// the daemon's connection to the ELF loader, and the daemon names the file
++// after the port of its end, PS5_NODE_JOB_ARGS_DIR/<port>.args. That lets
++// several Node jobs run at once, each with its own arguments. When there is
++// no such file, the fixed PS5_NODE_ARGS_FILE is read instead.
++//
++// Lines that start with --ps5- are for this launcher and are not passed on:
 +//
 +//   --ps5-env=NAME=value   set an environment variable
 +//   --ps5-cwd=DIR          change to DIR before starting
@@ -672,6 +680,8 @@ index 3295121..af52859 100644
 +// Without the last two, Node starts without touching signal handlers or
 +// resource limits.
 +
++#include <netinet/in.h>
++#include <sys/socket.h>
 +#include <unistd.h>
 +
 +#include <cstdint>
@@ -684,9 +694,33 @@ index 3295121..af52859 100644
 +#ifndef PS5_NODE_ARGS_FILE
 +#define PS5_NODE_ARGS_FILE "/data/ps5-node/args"
 +#endif
++#ifndef PS5_NODE_JOB_ARGS_DIR
++#define PS5_NODE_JOB_ARGS_DIR "/data/ps5-worker/jobs"
++#endif
 +
 +namespace node {
 +extern uint64_t ps5_process_init_flags;
++}
++
++// The arguments file the daemon wrote for this job, or "" when standard
++// output is not a TCP connection.
++static std::string Ps5JobArgsFile() {
++  struct sockaddr_storage peer;
++  socklen_t len = sizeof(peer);
++  memset(&peer, 0, sizeof(peer));
++  if (getpeername(STDOUT_FILENO, reinterpret_cast<struct sockaddr*>(&peer),
++                  &len) != 0) {
++    return "";
++  }
++  unsigned port = 0;
++  if (peer.ss_family == AF_INET) {
++    port = ntohs(reinterpret_cast<struct sockaddr_in*>(&peer)->sin_port);
++  } else if (peer.ss_family == AF_INET6) {
++    port = ntohs(reinterpret_cast<struct sockaddr_in6*>(&peer)->sin6_port);
++  }
++  if (port == 0) return "";
++  return std::string(PS5_NODE_JOB_ARGS_DIR "/") + std::to_string(port) +
++         ".args";
 +}
 +
 +int main(int, char*[]) {
@@ -694,9 +728,15 @@ index 3295121..af52859 100644
 +  uint64_t flags = node::ProcessInitializationFlags::kNoDefaultSignalHandling |
 +                   node::ProcessInitializationFlags::kNoAdjustResourceLimits;
 +
-+  std::ifstream file(PS5_NODE_ARGS_FILE);
-+  if (!file) {
-+    fprintf(stderr, "node: cannot read %s\n", PS5_NODE_ARGS_FILE);
++  std::string args_file = Ps5JobArgsFile();
++  std::ifstream file;
++  if (!args_file.empty()) file.open(args_file);
++  if (!file.is_open()) {
++    args_file = PS5_NODE_ARGS_FILE;
++    file.open(args_file);
++  }
++  if (!file.is_open()) {
++    fprintf(stderr, "node: cannot read %s\n", args_file.c_str());
 +    return 9;
 +  }
 +  for (std::string line; std::getline(file, line);) {
@@ -706,7 +746,7 @@ index 3295121..af52859 100644
 +      std::string pair = line.substr(10);
 +      size_t eq = pair.find('=');
 +      if (eq == std::string::npos || eq == 0) {
-+        fprintf(stderr, "node: bad line in %s: %s\n", PS5_NODE_ARGS_FILE,
++        fprintf(stderr, "node: bad line in %s: %s\n", args_file.c_str(),
 +                line.c_str());
 +        return 9;
 +      }
@@ -724,7 +764,7 @@ index 3295121..af52859 100644
 +          ~uint64_t{node::ProcessInitializationFlags::kNoAdjustResourceLimits};
 +    } else if (line.rfind("--ps5-", 0) == 0) {
 +      fprintf(stderr, "node: unknown launcher line in %s: %s\n",
-+              PS5_NODE_ARGS_FILE, line.c_str());
++              args_file.c_str(), line.c_str());
 +      return 9;
 +    } else {
 +      args.push_back(line);
@@ -751,6 +791,25 @@ index 3295121..af52859 100644
  #else
  // UNIX
  
+diff --git a/src/node_worker.cc b/src/node_worker.cc
+index 7bae297..221e8e9 100644
+--- a/src/node_worker.cc
++++ b/src/node_worker.cc
+@@ -152,6 +152,14 @@ void Worker::UpdateResourceConstraints(ResourceConstraints* constraints) {
+     constraints->set_code_range_size_in_bytes(
+         static_cast<size_t>(resource_limits_[kCodeRangeSizeMb] * kMB));
+   } else {
++#if defined(__PROSPERO__)
++    // PS5 port. V8 reserves 512 MiB of address space for the code of each
++    // isolate, and on the console a process runs out of what it may reserve
++    // long before it runs out of memory: with the default, the 12th worker
++    // thread could not start. 128 MiB is what V8 itself uses when pointers
++    // are compressed; 16 workers started with it. resourceLimits still wins.
++    constraints->set_code_range_size_in_bytes(static_cast<size_t>(128 * kMB));
++#endif
+     resource_limits_[kCodeRangeSizeMb] =
+         constraints->code_range_size_in_bytes() / kMB;
+   }
 diff --git a/tools/v8_gypfiles/v8.gyp b/tools/v8_gypfiles/v8.gyp
 index 8c3a558..2fb1001 100644
 --- a/tools/v8_gypfiles/v8.gyp

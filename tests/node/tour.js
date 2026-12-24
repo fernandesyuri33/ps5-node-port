@@ -58,7 +58,8 @@ async function main() {
   });
   await test('fs sync', () => {
     const fs = require('fs');
-    const dir = '/data/ps5-node/tmp';
+    // A directory of this run alone: it is removed whole at the end.
+    const dir = '/data/ps5-node/tour-' + process.pid + '-a';
     fs.mkdirSync(dir, { recursive: true });
     const file = dir + '/a.txt';
     fs.writeFileSync(file, 'hello\n');
@@ -74,7 +75,7 @@ async function main() {
   await test('fs promises and streams', async () => {
     const fs = require('fs');
     const { pipeline } = require('stream/promises');
-    const dir = '/data/ps5-node/tmp2';
+    const dir = '/data/ps5-node/tour-' + process.pid + '-b';
     await fs.promises.mkdir(dir, { recursive: true });
     const big = Buffer.alloc(4 << 20, 'x');
     await fs.promises.writeFile(dir + '/big', big);

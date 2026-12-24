@@ -1,7 +1,8 @@
 # Node.js on the console
 
 `tour.js` is a first tour of Node on the console: 18 short checks, one
-line each, with a 60 second guard. `crypto-tour.js` is a second one, 12
+line each, with a 60 second guard. Its file checks work in directories
+named after the process and remove them at the end. `crypto-tour.js` is a second one, 12
 checks for what OpenSSL and ICU add: hashes, ciphers, signatures, key
 derivation, WebCrypto, `Intl`, TLS and HTTPS. Neither starts a process
 or sends a signal. `tour-result.txt` and `crypto-tour-result.txt` are
@@ -10,9 +11,24 @@ their outputs on the console, each run once.
 ## How a Node payload gets its arguments
 
 A payload is started with no arguments and no environment. The patched
-`node_main.cc` reads them from a text file on the console,
-`/data/ps5-node/args`: one argument per line, in order, the script path
-included. Lines that start with `--ps5-` are for the launcher:
+`node_main.cc` reads them from a text file on the console: one argument
+per line, in order, the script path included. It looks in two places:
+
+1. **The file of this job alone.** The ps5-worker daemon (0.8.0 or
+   later) can run an ELF that is stored on the console and hand it
+   arguments (`ps5ctl.py run`, or `remote_elf` and `args` in its MCP
+   tool). A job's standard output is the daemon's connection to the ELF
+   loader, so the daemon writes the arguments to
+   `/data/ps5-worker/jobs/<port>.args`, named after the port of its end
+   of that connection, before the job starts, and removes the file when
+   the job ends. The launcher calls `getpeername` on descriptor 1 and
+   opens that file. Several Node jobs can run at once, each with its own
+   arguments.
+2. **`/data/ps5-node/args`**, when there is no such file: one file for
+   the whole console, so one Node job at a time. This is what works with
+   an older daemon, or when the Node ELF is sent as a payload by hand.
+
+Lines that start with `--ps5-` are for the launcher:
 
 | Line | Effect |
 | --- | --- |
@@ -26,8 +42,14 @@ Without the last two, Node starts with `kNoDefaultSignalHandling` and
 starts the same way with them; the open-file limit is already at its
 maximum on the console (13,952), so nothing is raised.
 
-One file for the whole console means one Node job at a time. Passing
-arguments per job is open.
+`run.sh` runs the stored binary once with the arguments it is given:
+
+```bash
+ps5ctl.py upload out/Release/node /data/ps5-node/node      # once per build
+ps5ctl.py upload tests/node/tour.js /data/ps5-node/js/tour.js
+tests/node/run.sh /data/ps5-node/js/tour.js
+tests/node/run.sh -p 'process.argv.slice(1)' one "two words"
+```
 
 ## Results
 
@@ -49,9 +71,17 @@ inspector; a 126 MB ELF, what `configure-node.sh` builds):
   the patch works.
 - The script starts 0.15 to 0.18 s after the process, with 113 MiB
   resident.
-- A run takes about 21 s end to end, nearly all of it sending the
-  126 MB ELF to the console; the scripts themselves take 1.5 s and
-  0.7 s.
+- Sent as a payload from the PC, a run takes about 21 s end to end,
+  nearly all of it sending the 126 MB ELF; the scripts themselves take
+  1.4 s and 0.7 s. **Run from the copy stored on the console
+  (`ps5ctl.py run`), a run takes 7 to 8 s.** About 6.3 s of that pass
+  before Node's `main` starts, for any script (a one-line `-e` prints
+  after 6.4 s with Node up for 0.13 s); a 115 KB ELF run the same way
+  takes 0.3 s, so the time goes with the size of the ELF. Which part
+  (the daemon reading the file, the loader copying it, the loader
+  mapping it) is not split yet.
+- Four Node jobs started at the same moment each saw their own
+  arguments.
 - `os` answers: 16 CPUs, 8.0 GiB, type `FreeBSD`, release
   `0.0-prototype`, an empty host name, load average zero;
   `os.userInfo()` and `os.homedir()` throw (no user database).
@@ -77,8 +107,97 @@ none (`sha_ni` is absent from its `/proc/cpuinfo`).
 of `tour.js`; the two that failed need the crypto module. It started
 in 0.13 s with 70 MiB resident, and a run took about 15 s end to end.
 
-Not measured: the inspector, npm packages, long runs, memory growth,
-many workers, HTTPS under load.
+Not measured: the inspector, long runs, memory growth, workers under
+load, HTTPS under load.
+
+## Worker threads: how many, and why the patch changes a default
+
+`workers-alive.js` starts idle workers one at a time. Stock V8 for x64
+reserves 512 MiB of address space for the code of each isolate, and so
+does each worker. On the console:
+
+| Code range per worker | Result |
+| --- | --- |
+| 512 MiB (V8's default) | 11 workers alive; starting the 12th fails |
+| 128 MiB | 16 of 16 started |
+| 64 MiB | 24 of 24 started |
+
+With the default, the 12th worker ends the run: started one at a time,
+its `error` event says `EAGAIN`; started together, V8 aborts with
+"Fatal process out of memory: Failed to reserve virtual memory for
+CodeRange" and the job ends with code 137. The process had about
+200 MiB resident at that point, and the console had 8 GiB free. So what
+runs out is what a process may reserve, not memory in use. Where
+exactly the limit is has not been measured (a probe that reserves until
+refused is waiting for the owner's go-ahead).
+
+The patch makes 128 MiB the default for workers on the console
+(`node_worker.cc`); `resourceLimits.codeRangeSizeMb` still overrides
+it, and the main thread keeps 512 MiB. A worker there reports
+`{"maxYoungGenerationSizeMb":192,"maxOldGenerationSizeMb":2048,"codeRangeSizeMb":128,"stackSizeMb":4}`.
+
+Seen once and not again in three more runs: the job started a few
+seconds after a job that had died with 11 workers alive aborted with
+"Check failed: 12 == errno" in V8 (a failed memory call that did not
+answer `ENOMEM`).
+
+## Files: reading is quick, creating is slow
+
+A real `node_modules` (4,288 files in 603 directories, 55 MiB, from a
+small TypeScript project) was packed on the PC with `tar -czf` (16 MB),
+sent as one file (2.1 s) and unpacked on the console with
+`tools/unpack.js`. `tools/tree-hash.js` gave the same SHA-256 over all
+paths and contents on both sides. The two symbolic links in `.bin` were
+skipped, as `/data` takes none.
+
+| | Console | PC |
+| --- | --- | --- |
+| Unpack 4,288 files | 33.2 s (129 files/s) | 0.28 s |
+| Read all of them back and hash | 0.73 s, then 0.46 s | 0.27 s |
+| Remove that tree and a few small ones | about 25 s | |
+
+`fs-bench.js`, per call, on `/data`:
+
+| Step | Console | PC |
+| --- | --- | --- |
+| `mkdir` | 12.3 ms | 0.03 ms |
+| `open` creating a file | 4.1 ms | 0.01 ms |
+| first `write` (1.5 KiB) | 2.9 ms | under 0.01 ms |
+| `close` | 0.07 ms | under 0.01 ms |
+| `stat` | 0.03 ms | under 0.01 ms |
+| `readFile` (1.5 KiB) | 0.07 ms | 0.01 ms |
+| `unlink` | 5.0 ms | 0.01 ms |
+| one 32 MiB file | 146 MiB/s | 3,353 MiB/s |
+
+`fs-parallel.js`, files made per second with each thread in its own
+directory: 128 with 1 thread, 252 with 4, 287 with 8, 229 with 16.
+Removing those 8,700 files took 42.9 s.
+
+So anything that changes the file table of `/data` costs milliseconds
+and several threads only double the rate, while reading costs what it
+does on a PC. A tree of 76,000 files would take from five to ten
+minutes to unpack, once; loading modules from it afterwards is not the
+slow part.
+
+## TypeScript
+
+The `typescript` 5.9.3 package from npm (its `.tgz` as downloaded, 132
+files, unpacked with `tools/unpack.js` in 1.3 s) runs on the console:
+
+- `tsc --version` prints `Version 5.9.3`;
+- `tsc --strict --target es2022 --module commonjs --outDir ... demo.ts`
+  compiles a small file, and the output runs and prints the expected
+  line;
+- a file with a type error gets `error TS2322` and exit code 2;
+- type-checking the small file took 2.9 s inside Node on the console
+  (about 1 s for the whole command on the PC), plus the 6.3 s start.
+
+TypeScript 7 does not: its npm package starts a native program per
+platform (`@typescript/typescript-freebsd-x64` is asked for and does not
+exist), and the console starts no other program anyway.
+
+vitest has run a small package's tests, one test thread at a time; see
+`../vitest/README.md`. No project of real size has run yet.
 
 ## Starting a process
 
