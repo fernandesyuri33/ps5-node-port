@@ -22,6 +22,7 @@ bin/ps5-cc -O2 -o hello.elf hello.c
 | Missing functions | `src/ps5-missing.c` | A few functions the SDK declares and does not have |
 | Empty `libm`, `libutil`, `libkvm` | | Build files written for FreeBSD ask for them |
 | `<malloc.h>` | `include/` | The SDK has none |
+| `-rdynamic` dropped | `bin/ps5-cc` | The SDK's start-up code looks up each imported function by walking the program's own table of exported names. With `-rdynamic` that table holds every function of the program: Node spent 2.1 s there in every run |
 
 On request, when linking:
 
@@ -30,6 +31,7 @@ On request, when linking:
 | `PS5_FAULT_REPORT=1` | `src/ps5-fault.c`: a fault prints the signal, the address, the registers and the return addresses on the stack, instead of the program just ending with code 137 |
 | `PS5_VM_TRACK=1` | `src/ps5-vmtrack.c`: counts the separate pieces of mapped memory (the console has no `/proc`). It slows the program down |
 | `PS5_NO_MIMALLOC=1` | Leaves the allocator out, to compare with the console's |
+| `PS5_KEEP_EXPORTS=1` | Keeps `-rdynamic` and `--export-dynamic`, for a program that loads libraries which call back into it |
 
 When the program runs:
 

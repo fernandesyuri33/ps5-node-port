@@ -25,6 +25,11 @@ places a mapping without a wish above that, the console never does.
 
 Last run, 2026-12-24: 6 of 6 ok.
 
+`tests/kit/exports.sh` needs the SDK and a built kit. It links a small
+program with `-rdynamic` through `ps5-cc` and reads the result with
+`readelf`: the program's own function is not exported, and with
+`PS5_KEEP_EXPORTS=1` it is. Last run, 2026-12-24: 2 of 2 ok.
+
 ## On the console
 
 `vmlock.c` and `malloc.c` are built with `kit/bin/ps5-cc` and run once

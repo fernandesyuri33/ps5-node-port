@@ -29,7 +29,9 @@ if find node_modules -name '*.node' | grep -q .; then
 fi
 
 L=node_modules/@rolldown/binding-wasm32-wasi/rolldown-binding.wasi.cjs
-sed -i 's/^\tmaximum: 65536,$/\tmaximum: Number(process.env.PS5_WASM_MAX_PAGES) || 65536,/' "$L"
+# The loader's indentation differs between rolldown versions (a tab in
+# 1.6.0, two spaces in 1.0.0-rc.10).
+sed -i -E 's/^([[:space:]]+)maximum: 65536,$/\1maximum: Number(process.env.PS5_WASM_MAX_PAGES) || 65536,/' "$L"
 grep -q 'PS5_WASM_MAX_PAGES' "$L" || { echo "the loader changed: $L has no 'maximum: 65536' line"; exit 1; }
 
 # The same settings as on the console, so a failure shows here first.

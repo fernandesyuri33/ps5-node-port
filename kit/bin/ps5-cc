@@ -15,6 +15,14 @@
 # the object that prints where a fault happened (src/ps5-fault.c), and
 # PS5_VM_TRACK=1 the one that counts the separate pieces of mapped memory
 # (src/ps5-vmtrack.c).
+#
+# When linking it drops -rdynamic and --export-dynamic. With them every
+# function of the program goes into its dynamic symbol table, and the SDK's
+# start-up code walks that whole table, comparing names, once for each
+# function the program takes from the console's libraries. For Node that is
+# 107,000 names 350 times: 2.1 s of processor time before main, in every
+# run. PS5_KEEP_EXPORTS=1 keeps the options, for a program that loads
+# libraries which call back into it.
 set -e
 HERE="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 PORT="$(realpath "${HERE}/..")"
@@ -53,6 +61,14 @@ if [[ $LINKING == 1 && $HAS_INPUT == 1 ]]; then
   if [[ -n "${PS5_VM_TRACK:-}" ]]; then
     ALLOC+=("${PORT}/lib/ps5-vmtrack.o")
   fi
-  exec "$DRIVER" -I "${PORT}/include" -L "${PORT}/lib" "${PORT}/lib/ps5-syscalls.o" "${PORT}/lib/ps5-vmlock.o" "${ALLOC[@]}" "${WRAP[@]}" "$@" -lps5port
+  ARGS=()
+  for ARG in "$@"; do
+    case "$ARG" in
+      -rdynamic|-export-dynamic|-Wl,--export-dynamic|-Wl,-export-dynamic|-Wl,-E)
+        [[ -n "${PS5_KEEP_EXPORTS:-}" ]] && ARGS+=("$ARG") ;;
+      *) ARGS+=("$ARG") ;;
+    esac
+  done
+  exec "$DRIVER" -I "${PORT}/include" -L "${PORT}/lib" "${PORT}/lib/ps5-syscalls.o" "${PORT}/lib/ps5-vmlock.o" "${ALLOC[@]}" "${WRAP[@]}" "${ARGS[@]}" -lps5port
 fi
 exec "$DRIVER" -I "${PORT}/include" "$@"

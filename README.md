@@ -25,13 +25,14 @@ phase 7 of `ROADMAP.md` there).
 | Path | What it is |
 | --- | --- |
 | `kit/` | A compiler wrapper for the SDK (`bin/ps5-cc`, `bin/ps5-c++`) and what it links into every program: a replacement for the SDK's system call stubs, a lock around memory mapping, an allocator that works with threads (mimalloc, downloaded by a script), a stand-in `<malloc.h>`; and `configure-node.sh`. See `kit/README.md` |
-| `patches/libuv-1.51.0.patch` | Changes to libuv 1.51.0 (tag `v1.51.0`) |
+| `patches/libuv-1.51.0.patch` | Changes to libuv 1.51.0 (tag `v1.51.0`). Among them: `uv_spawn` answers `ENOSYS` without creating a child, because the console runs no other program |
 | `patches/node-24.11.1.patch` | Changes to the Node.js 24.11.1 source tree: the same libuv changes, two gyp files, five V8 files (page size, address hints, how much a WebAssembly memory reserves), a `main` that reads its arguments from a file, and a smaller code range for worker threads |
 | `tests/libuv/` | How libuv's own tests were run on the console, the list that was run, and the verdict per test |
 | `samples/v8-hello/` | The first V8 program that ran on the console, how to build it, and its output |
 | `tests/kit/` | Tests of the kit: one script for a PC, two small programs for the console |
 | `tests/node/` | Two tours of Node on the console (the basics; crypto, `Intl` and HTTPS), their results, how a Node payload gets its arguments, and what was measured about worker threads, memory, files and TypeScript |
 | `tests/vitest/` | A small TypeScript package with 51 vitest tests, the script that prepares its `node_modules` for the console, and what happened when it ran there |
+| `tests/workspace/` | Two libraries of a real workspace under vitest (341 tests): the timings against a PC, what had to change around them, and two preloads that show why a run stops printing |
 | `tools/` | `unpack.js` unpacks a `.tar` or `.tar.gz` with Node alone, which is how a whole directory gets to the console; `tree-hash.js` says whether it arrived whole |
 
 ## What was measured on the console
@@ -66,8 +67,16 @@ Firmware 14.10, SDK v0.50.
 - Node 24.11.1 runs: see `tests/node/README.md` for the checks, the
   timings against a PC and what was left out on purpose. From there
   too:
-  - a run from the binary stored on the console takes 7 to 8 s, of
-    which 6.3 s pass before Node starts;
+  - a run from the binary stored on the console prints its first line
+    after 0.9 to 1.2 s. It was 3.0 to 6.6 s until the kit stopped
+    passing `-rdynamic` on: the SDK's start-up code walks the program's
+    whole table of exported names once for each imported function. The
+    two ends of each range are two states of the console, see the open
+    questions;
+  - `child_process` fails at once with `ENOSYS` and creates no child:
+    the kernel refuses `execve`, so the libuv patch answers before
+    `fork`. A tool that starts processes by default now says so instead
+    of waiting for a child that never comes;
   - with V8's default of 512 MiB of code range per isolate, the 12th
     worker thread cannot start; the patch gives workers 128 MiB;
   - on `/data`, creating a file costs about 7 ms and a directory 12 ms
@@ -197,18 +206,32 @@ Things learned on the way, so nobody has to learn them twice:
 
 ## Open questions
 
-- A project of real size and with dependencies of its own: only a
-  51-test demo has run.
+- A project of real size: a 51-test demo and two libraries of a real
+  workspace (21 test files, 341 tests, `tests/workspace/README.md`) have
+  run, the second in 4.1 to 4.7 s against 1.0 s on the PC. An
+  application with a thousand test files, a database or a browser-like
+  environment has not.
 - What four threads still lose: they do 1.4 to 1.9 times the work of
   one. The kit's lock is part of it.
 - What exactly the console charges for a mapping that stands alone, and
   whether mappings outside the 6.8 GiB window come out of the same
   total.
-- Where the 6.3 s before Node starts go, and whether a smaller ELF or a
-  different way of loading shortens them.
+- How to hold the console's fast state on purpose. The console has two
+  speeds, and what switches them is a registered application being
+  open (measured 2026-12-25, see `tests/workspace/README.md` and probe
+  30 in ps5-worker's `probes/RESULTS.md`). With nothing open, memory
+  reads are seven to eight times slower than the PC's; with another
+  homebrew application open behind the home screen they are three to
+  four and a half times faster, and the 341 tests below take 1.9 s
+  instead of 4.6 s. The speed does not drop at once when the
+  application is closed. The status the daemon reports (800 MHz,
+  temperatures) does not tell the states apart. Not measured: whether
+  any application does it, how long the speed lasts after closing, and
+  what it costs in fan noise and power.
 - How a Node.js on the console starts other programs. `execve` is
-  refused, so stock `child_process` fails (tried once, see
-  `tests/node/README.md`); `fork` and worker threads work.
+  refused, so `child_process` fails (with `ENOSYS`, before any child is
+  created; see `tests/node/README.md`); `fork` alone and worker threads
+  work.
 - A `node_modules` laid out with symbolic links (pnpm) cannot be copied
   to `/data` as it is.
 

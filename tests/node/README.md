@@ -74,12 +74,24 @@ inspector; a 126 MB ELF, what `configure-node.sh` builds):
 - Sent as a payload from the PC, a run takes about 21 s end to end,
   nearly all of it sending the 126 MB ELF; the scripts themselves take
   1.4 s and 0.7 s. **Run from the copy stored on the console
-  (`ps5ctl.py run`), a run takes 7 to 8 s.** About 6.3 s of that pass
-  before Node's `main` starts, for any script (a one-line `-e` prints
-  after 6.4 s with Node up for 0.13 s); a 115 KB ELF run the same way
-  takes 0.3 s, so the time goes with the size of the ELF. Which part
-  (the daemon reading the file, the loader copying it, the loader
-  mapping it) is not split yet.
+  (`ps5ctl.py run`), a one-line script prints after 0.9 to 1.2 s.**
+  With Node as first built it was 3.0 to 6.6 s. The console has two
+  speeds (it is faster while a registered application is open, see
+  `../workspace/README.md`), and each range is one build measured in
+  both:
+
+  | Console state on 2026-12-24 | Node as first built | Linked without `-rdynamic` |
+  |---|---|---|
+  | Fast (about an hour in the evening) | 2.8 to 3.0 s, 2.1 s of it CPU time before the script | 0.82 to 0.94 s, 0.09 s |
+  | Slow (afternoon, and from about midnight) | 6.5 to 6.6 s, 5.3 s | 1.11 to 1.22 s, 0.12 s |
+
+  The difference went to the SDK's start-up code: it finds each of the
+  352 functions Node takes from the console's libraries by walking
+  Node's own table of exported names, and Node's build asks for
+  `-rdynamic`, which put 107,168 names there. `ps5-cc` now drops the
+  option. `time-run.py` shows when the first output and the end of a
+  run arrive; `process.cpuUsage()` on the first line of a script shows
+  what the process spent before it.
 - Four Node jobs started at the same moment each saw their own
   arguments.
 - `os` answers: 16 CPUs, 8.0 GiB, type `FreeBSD`, release
@@ -221,20 +233,22 @@ files, unpacked with `tools/unpack.js` in 1.3 s) runs on the console:
   line;
 - a file with a type error gets `error TS2322` and exit code 2;
 - type-checking the small file took 2.9 s inside Node on the console
-  (about 1 s for the whole command on the PC), plus the 6.3 s start.
+  (about 1 s for the whole command on the PC), plus the start (6.3 s
+  when this was measured, about 1 s since the start-up fix).
 
 TypeScript 7 does not: its npm package starts a native program per
 platform (`@typescript/typescript-freebsd-x64` is asked for and does not
 exist), and the console starts no other program anyway.
 
 vitest has run a small package's tests in one, two and four test
-threads; see `../vitest/README.md`. No project of real size has run
-yet.
+threads (`../vitest/README.md`), and two libraries of a real workspace,
+21 test files and 341 tests (`../workspace/README.md`). No whole
+application has run yet.
 
 ## Starting a process
 
 `spawn-once.js` calls `child_process.spawn` once, on an ELF built for
-the console. Run once:
+the console. With Node as first built, run once:
 
 ```
 [9 ms] calling spawn
@@ -250,5 +264,21 @@ tries a shell that does not exist, hence `ENOENT`; that last part is
 not checked). Node keeps working afterwards. So stock `child_process`
 starts nothing on the console, and parallel work inside Node means
 worker threads.
+
+That build made a child each time, only for the child to fail, and the
+error came late: vitest with its default pool (processes) printed its
+banner and then nothing for 170 s. Since 2026-12-25 the libuv patch
+makes `uv_spawn` answer `ENOSYS` before `fork` (in the binary the
+function is a few stores and a return, no call), so no child is
+created:
+
+```
+[8 ms] calling spawn
+[10 ms] spawn threw: ENOSYS spawn ENOSYS
+[2122 ms] after: file ok, worker 42, rss 109 MiB
+```
+
+and the same vitest run ends in 12.8 s with `Failed to start forks
+worker ... Caused by: Error: spawn ENOSYS`.
 
 Not run, on purpose: sending signals.

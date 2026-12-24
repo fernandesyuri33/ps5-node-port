@@ -214,6 +214,28 @@ index 717f3fa..8a05b72 100644
  #if defined(__APPLE__)                                                        \
      || defined(_AIX71)                                                        \
      || defined(__DragonFly__)                                                 \
+diff --git a/deps/uv/src/unix/process.c b/deps/uv/src/unix/process.c
+index 43e6b79..cac64db 100644
+--- a/deps/uv/src/unix/process.c
++++ b/deps/uv/src/unix/process.c
+@@ -969,6 +969,17 @@ int uv_spawn(uv_loop_t* loop,
+ #if defined(__APPLE__) && (TARGET_OS_TV || TARGET_OS_WATCH)
+   /* fork is marked __WATCHOS_PROHIBITED __TVOS_PROHIBITED. */
+   return UV_ENOSYS;
++#elif defined(__PROSPERO__)
++  /* The PS5 kernel refuses execve of a payload, so a child can never become
++   * the requested program. Fail here, before fork(): no child is created,
++   * and the caller gets an error at once instead of a late ENOENT. The
++   * handle is initialized first, as on the other error paths, because the
++   * caller is expected to uv_close() it.
++   */
++  uv__handle_init(loop, (uv_handle_t*)process, UV_PROCESS);
++  uv__queue_init(&process->queue);
++  process->status = 0;
++  return UV_ENOSYS;
+ #else
+   int pipes_storage[8][2];
+   int (*pipes)[2];
 diff --git a/deps/uv/src/unix/ps5-compat.c b/deps/uv/src/unix/ps5-compat.c
 new file mode 100644
 index 0000000..b7561be

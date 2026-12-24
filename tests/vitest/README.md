@@ -16,8 +16,19 @@ tests pass in every setting tried; the time is the one vitest reports.
 | 2 | 1.38 s | 2.81 s |
 | 4 | 1.67 s | 2.71 s, and 2.64 s in a second run |
 
-On the PC, one reused thread: 0.9 s. The whole command takes about
-6.3 s more on the console, which pass before Node starts.
+On the PC, one reused thread: 0.9 s. When the table was measured, the
+whole command took about 6.3 s more on the console, which passed before
+Node started.
+
+Later the same day, with Node linked without `-rdynamic` (see
+`../node/README.md`): one reused thread 0.79 s, four reused threads
+1.05 s, and the whole command 2.95 s and 3.15 s. For about an hour that
+evening the console ran everything faster than when the table was
+measured, the old binary too (0.76 s with one reused thread, 4.99 s for
+the whole command). Around midnight it was back at the table's speed:
+one reused thread 1.32 to 1.47 s, with either binary. What switches the
+console between the two was found the next day: it is faster while a
+registered application is open (see `../workspace/README.md`).
 
 The two runs with four fresh threads had 11 and 13 worker threads
 alive at once (five or six of the bundler's, the rest for tests), 4408
@@ -72,8 +83,10 @@ Nothing in vitest, vite or the tests. Under `node_modules`, done by
   the memory ceiling.
 - `node_modules/.bin` is left out: symbolic links.
 
-And on the command line: `--pool=threads` (set in `vitest.config.ts`;
-the default pool starts processes, which the console refuses).
+And the pool: `threads`, set in `vitest.config.ts` (the default pool
+starts processes, which the console refuses). With `projects` in the
+config that setting is not inherited; pass `--pool=threads` on the
+command line, as `../workspace/README.md` does.
 
 ## Running it
 
@@ -107,8 +120,8 @@ script. The three thread settings keep the bundler's own pool small
 ## Not measured
 
 - More than four test threads. An ELF job runs on five CPUs.
-- A package with dependencies of its own, a workspace, or a test count
-  anywhere near a real project's.
+- A test count anywhere near a whole application's. Two libraries of a
+  real workspace, one with a dependency, are in `../workspace/README.md`.
 - Whether the lower memory ceiling (`PS5_WASM_MAX_PAGES`) is still
   needed: every passing run had it. The bundler's memory is shared, so
   without it 4 GiB of the 6.8 GiB would be reserved at once.
