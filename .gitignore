@@ -1,0 +1,4 @@
+kit/lib/
+*.elf
+*.o
+__pycache__/

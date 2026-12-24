@@ -1,0 +1,480 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 73d5aff..10b0305 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -287,6 +287,12 @@ if(CMAKE_SYSTEM_NAME MATCHES "DragonFly|FreeBSD")
+   list(APPEND uv_sources src/unix/freebsd.c)
+ endif()
+ 
++# The PS5 payload SDK's toolchain file sets PROSPERO and calls the system
++# FreeBSD.
++if(PROSPERO)
++  list(APPEND uv_sources src/unix/ps5-compat.c)
++endif()
++
+ if(CMAKE_SYSTEM_NAME MATCHES "DragonFly|FreeBSD|NetBSD|OpenBSD")
+   list(APPEND uv_sources src/unix/posix-hrtime.c src/unix/bsd-proctitle.c)
+ endif()
+@@ -433,8 +439,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "QNX")
+ endif()
+ 
+ if(APPLE OR CMAKE_SYSTEM_NAME MATCHES "DragonFly|FreeBSD|Linux|NetBSD|OpenBSD")
+-  list(APPEND uv_test_libraries util)
+-  list(APPEND uv_libraries m)
++  # The PS5 payload SDK has no libutil and keeps the math functions in libc.
++  if(NOT PROSPERO)
++    list(APPEND uv_test_libraries util)
++    list(APPEND uv_libraries m)
++  endif()
+ endif()
+ 
+ if(CYGWIN OR MSYS)
+diff --git a/src/unix/freebsd.c b/src/unix/freebsd.c
+index a6de29c..5703c24 100644
+--- a/src/unix/freebsd.c
++++ b/src/unix/freebsd.c
+@@ -91,6 +91,34 @@ int uv_exepath(char* buffer, size_t* size) {
+   return 0;
+ }
+ 
++#if defined(__PROSPERO__)
++/* The system's own memory counters are not readable from a payload. What a
++ * payload can use is its "flexible memory" budget, so report that.
++ */
++int sceKernelAvailableFlexibleMemorySize(size_t* size);
++int sceKernelConfiguredFlexibleMemorySize(size_t* size);
++long sceKernelGetCpuFrequency(void);
++
++
++uint64_t uv_get_free_memory(void) {
++  size_t size;
++
++  if (sceKernelAvailableFlexibleMemorySize(&size))
++    return 0;
++
++  return (uint64_t) size;
++}
++
++
++uint64_t uv_get_total_memory(void) {
++  size_t size;
++
++  if (sceKernelConfiguredFlexibleMemorySize(&size))
++    return 0;
++
++  return (uint64_t) size;
++}
++#else
+ uint64_t uv_get_free_memory(void) {
+   int freecount;
+   size_t size = sizeof(freecount);
+@@ -114,6 +142,7 @@ uint64_t uv_get_total_memory(void) {
+ 
+   return (uint64_t) info;
+ }
++#endif  /* __PROSPERO__ */
+ 
+ 
+ uint64_t uv_get_constrained_memory(void) {
+@@ -131,6 +160,11 @@ void uv_loadavg(double avg[3]) {
+   size_t size = sizeof(info);
+   int which[] = {CTL_VM, VM_LOADAVG};
+ 
++#if defined(__PROSPERO__)
++  /* The console has no vm.loadavg: report zeros instead of leaving garbage. */
++  avg[0] = avg[1] = avg[2] = 0;
++#endif
++
+   if (sysctl(which, ARRAY_SIZE(which), &info, &size, NULL, 0) < 0) return;
+ 
+   avg[0] = (double) info.ldavg[0] / info.fscale;
+@@ -139,6 +173,44 @@ void uv_loadavg(double avg[3]) {
+ }
+ 
+ 
++#if defined(__PROSPERO__)
++/* The console's kernel returns a larger record than the SDK's struct
++ * kinfo_proc, so ask for the size first. The number leaves out memory the
++ * process gets from the console's own allocator, which malloc() uses.
++ */
++int uv_resident_set_memory(size_t* rss) {
++  struct kinfo_proc* kinfo;
++  size_t kinfo_size;
++  int mib[4];
++  int err;
++
++  mib[0] = CTL_KERN;
++  mib[1] = KERN_PROC;
++  mib[2] = KERN_PROC_PID;
++  mib[3] = getpid();
++
++  kinfo_size = 0;
++  if (sysctl(mib, ARRAY_SIZE(mib), NULL, &kinfo_size, NULL, 0))
++    return UV__ERR(errno);
++
++  kinfo_size += kinfo_size / 4;
++  if (kinfo_size < sizeof(*kinfo))
++    kinfo_size = sizeof(*kinfo);
++
++  kinfo = uv__calloc(1, kinfo_size);
++  if (kinfo == NULL)
++    return UV_ENOMEM;
++
++  err = 0;
++  if (sysctl(mib, ARRAY_SIZE(mib), kinfo, &kinfo_size, NULL, 0))
++    err = UV__ERR(errno);
++  else
++    *rss = (size_t) kinfo->ki_rssize * getpagesize();
++
++  uv__free(kinfo);
++  return err;
++}
++#else
+ int uv_resident_set_memory(size_t* rss) {
+   struct kinfo_proc kinfo;
+   size_t page_size;
+@@ -165,6 +237,7 @@ int uv_resident_set_memory(size_t* rss) {
+ 
+   return 0;
+ }
++#endif
+ 
+ 
+ int uv_uptime(double* uptime) {
+@@ -179,6 +252,72 @@ int uv_uptime(double* uptime) {
+ }
+ 
+ 
++#if defined(__PROSPERO__)
++/* hw.ncpu is readable. The model name, the clock rate and the per-CPU times
++ * may not be: report what there is instead of failing.
++ */
++int uv_cpu_info(uv_cpu_info_t** cpu_infos, int* count) {
++  unsigned int ticks = (unsigned int)sysconf(_SC_CLK_TCK);
++  unsigned int multiplier = ticks > 0 && ticks <= 1000 ? 1000 / ticks : 1;
++  uv_cpu_info_t* cpu_info;
++  char model[512];
++  long* cp_times;
++  long freq;
++  int numcpus;
++  size_t size;
++  int i;
++
++  size = sizeof(numcpus);
++  if (sysctlbyname("hw.ncpu", &numcpus, &size, NULL, 0))
++    return UV__ERR(errno);
++
++  size = sizeof(model);
++  if (sysctlbyname("hw.model", &model, &size, NULL, 0))
++    snprintf(model, sizeof(model), "unknown");
++  model[sizeof(model) - 1] = '\0';
++
++  freq = sceKernelGetCpuFrequency();
++  if (freq < 0)
++    freq = 0;
++
++  size = numcpus * CPUSTATES * sizeof(long);
++  cp_times = uv__calloc(numcpus * CPUSTATES, sizeof(long));
++  if (cp_times == NULL)
++    return UV_ENOMEM;
++
++  if (sysctlbyname("kern.cp_times", cp_times, &size, NULL, 0))
++    memset(cp_times, 0, numcpus * CPUSTATES * sizeof(long));
++
++  *cpu_infos = uv__calloc(numcpus, sizeof(**cpu_infos));
++  if (*cpu_infos == NULL) {
++    uv__free(cp_times);
++    return UV_ENOMEM;
++  }
++
++  *count = numcpus;
++
++  for (i = 0; i < numcpus; i++) {
++    cpu_info = &(*cpu_infos)[i];
++
++    cpu_info->cpu_times.user =
++        (uint64_t)(cp_times[CP_USER + i * CPUSTATES]) * multiplier;
++    cpu_info->cpu_times.nice =
++        (uint64_t)(cp_times[CP_NICE + i * CPUSTATES]) * multiplier;
++    cpu_info->cpu_times.sys =
++        (uint64_t)(cp_times[CP_SYS + i * CPUSTATES]) * multiplier;
++    cpu_info->cpu_times.idle =
++        (uint64_t)(cp_times[CP_IDLE + i * CPUSTATES]) * multiplier;
++    cpu_info->cpu_times.irq =
++        (uint64_t)(cp_times[CP_INTR + i * CPUSTATES]) * multiplier;
++
++    cpu_info->model = uv__strdup(model);
++    cpu_info->speed = (int)(freq / 1000000);
++  }
++
++  uv__free(cp_times);
++  return 0;
++}
++#else
+ int uv_cpu_info(uv_cpu_info_t** cpu_infos, int* count) {
+   unsigned int ticks = (unsigned int)sysconf(_SC_CLK_TCK),
+                multiplier = ((uint64_t)1000L / ticks), cpuspeed, maxcpus,
+@@ -272,6 +411,7 @@ int uv_cpu_info(uv_cpu_info_t** cpu_infos, int* count) {
+   uv__free(cp_times);
+   return 0;
+ }
++#endif  /* __PROSPERO__ */
+ 
+ 
+ ssize_t
+diff --git a/src/unix/fs.c b/src/unix/fs.c
+index 717f3fa..8a05b72 100644
+--- a/src/unix/fs.c
++++ b/src/unix/fs.c
+@@ -203,6 +203,18 @@ static ssize_t uv__fs_fdatasync(uv_fs_t* req) {
+ }
+ 
+ 
++#if defined(__PROSPERO__)
++/* The console's kernel refuses futimens() and utimensat(): see ps5-compat.c. */
++int uv__ps5_futimens(int fd, const struct timespec ts[2]);
++int uv__ps5_utimensat(int dirfd,
++                      const char* path,
++                      const struct timespec ts[2],
++                      int flags);
++# define futimens uv__ps5_futimens
++# define utimensat uv__ps5_utimensat
++#endif
++
++
+ #if defined(__APPLE__)                                                        \
+     || defined(_AIX71)                                                        \
+     || defined(__DragonFly__)                                                 \
+diff --git a/src/unix/ps5-compat.c b/src/unix/ps5-compat.c
+new file mode 100644
+index 0000000..b7561be
+--- /dev/null
++++ b/src/unix/ps5-compat.c
+@@ -0,0 +1,189 @@
++/* Copyright libuv project contributors. All rights reserved.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to
++ * deal in the Software without restriction, including without limitation the
++ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
++ * sell copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
++ * IN THE SOFTWARE.
++ */
++
++/* Functions libuv's FreeBSD code calls that the PS5 payload SDK does not
++ * provide. accept4 and dup3 are not atomic here: another thread that forks
++ * between the two calls sees the descriptor without close-on-exec.
++ */
++
++#include <sys/types.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/time.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stddef.h>
++#include <unistd.h>
++
++
++int accept4(int s, struct sockaddr* addr, socklen_t* len, int flags) {
++  int saved_errno;
++  int fd;
++  int r;
++
++  fd = accept(s, addr, len);
++  if (fd < 0)
++    return fd;
++
++  r = 0;
++  if (flags & SOCK_CLOEXEC)
++    r = fcntl(fd, F_SETFD, FD_CLOEXEC);
++
++  if (r == 0 && (flags & SOCK_NONBLOCK)) {
++    r = fcntl(fd, F_GETFL, 0);
++    if (r >= 0)
++      r = fcntl(fd, F_SETFL, r | O_NONBLOCK);
++  }
++
++  if (r < 0) {
++    saved_errno = errno;
++    close(fd);
++    errno = saved_errno;
++    return -1;
++  }
++
++  return fd;
++}
++
++
++int dup3(int oldfd, int newfd, int flags) {
++  if (oldfd == newfd) {
++    errno = EINVAL;
++    return -1;
++  }
++
++  if (dup2(oldfd, newfd) < 0)
++    return -1;
++
++  if ((flags & O_CLOEXEC) && fcntl(newfd, F_SETFD, FD_CLOEXEC) < 0)
++    return -1;
++
++  return newfd;
++}
++
++
++/* There is no process title to set. */
++void setproctitle(const char* fmt, ...) {
++  (void) fmt;
++}
++
++
++/* No terminal is ever attached to a payload. */
++int ttyname_r(int fd, char* buf, size_t len) {
++  (void) fd;
++  (void) buf;
++  (void) len;
++  return ENOTTY;
++}
++
++
++/* Turn the two timespecs of futimens()/utimensat() into the timevals of
++ * futimes()/utimes(). `st` holds the file's current times, or is NULL when
++ * they could not be read.
++ */
++static int uv__ps5_to_timeval(const struct timespec ts[2],
++                              const struct stat* st,
++                              struct timeval tv[2]) {
++  struct timeval now;
++  int i;
++
++  if (gettimeofday(&now, NULL))
++    return -1;
++
++  for (i = 0; i < 2; i++) {
++    if (ts == NULL || ts[i].tv_nsec == UTIME_NOW) {
++      tv[i] = now;
++    } else if (ts[i].tv_nsec == UTIME_OMIT) {
++      if (st == NULL) {
++        errno = EINVAL;
++        return -1;
++      }
++      tv[i].tv_sec = i == 0 ? st->st_atim.tv_sec : st->st_mtim.tv_sec;
++      tv[i].tv_usec = (i == 0 ? st->st_atim.tv_nsec : st->st_mtim.tv_nsec) / 1000;
++    } else {
++      tv[i].tv_sec = ts[i].tv_sec;
++      tv[i].tv_usec = ts[i].tv_nsec / 1000;
++    }
++  }
++
++  return 0;
++}
++
++
++static int uv__ps5_needs_stat(const struct timespec ts[2]) {
++  return ts != NULL &&
++         (ts[0].tv_nsec == UTIME_OMIT || ts[1].tv_nsec == UTIME_OMIT);
++}
++
++
++/* The console's kernel answers futimens() with ESRCH and utimensat() with
++ * EACCES whatever the arguments. futimes(), utimes() and lutimes() work, at
++ * microsecond resolution, which is what libuv keeps anyway.
++ */
++int uv__ps5_futimens(int fd, const struct timespec ts[2]) {
++  struct timeval tv[2];
++  struct stat st;
++  int have_st;
++
++  have_st = 0;
++  if (uv__ps5_needs_stat(ts)) {
++    if (fstat(fd, &st))
++      return -1;
++    have_st = 1;
++  }
++
++  if (uv__ps5_to_timeval(ts, have_st ? &st : NULL, tv))
++    return -1;
++
++  return futimes(fd, tv);
++}
++
++
++int uv__ps5_utimensat(int dirfd,
++                      const char* path,
++                      const struct timespec ts[2],
++                      int flags) {
++  struct timeval tv[2];
++  struct stat st;
++  int have_st;
++  int nofollow;
++
++  /* libuv only ever passes AT_FDCWD. */
++  if (dirfd != AT_FDCWD) {
++    errno = ENOSYS;
++    return -1;
++  }
++
++  nofollow = flags & AT_SYMLINK_NOFOLLOW;
++
++  have_st = 0;
++  if (uv__ps5_needs_stat(ts)) {
++    if (nofollow ? lstat(path, &st) : stat(path, &st))
++      return -1;
++    have_st = 1;
++  }
++
++  if (uv__ps5_to_timeval(ts, have_st ? &st : NULL, tv))
++    return -1;
++
++  return nofollow ? lutimes(path, tv) : utimes(path, tv);
++}
+diff --git a/src/unix/thread.c b/src/unix/thread.c
+index 34fea36..2aeddbf 100644
+--- a/src/unix/thread.c
++++ b/src/unix/thread.c
+@@ -918,7 +918,7 @@ int uv__thread_setname(const char* name) {
+   namebuf[sizeof(namebuf) - 1] = '\0';
+   return UV__ERR(pthread_setname_np(pthread_self(), "%s", namebuf));
+ }
+-#elif defined(__OpenBSD__)
++#elif defined(__OpenBSD__) || defined(__PROSPERO__)
+ int uv__thread_setname(const char* name) {
+   char namebuf[UV_PTHREAD_MAX_NAMELEN_NP];
+   strncpy(namebuf, name, sizeof(namebuf) - 1);
+@@ -942,6 +942,24 @@ int uv__thread_setname(const char* name) {
+ int uv__thread_getname(uv_thread_t* tid, char* name, size_t size) {
+   return UV_ENOSYS;
+ }
++#elif defined(__PROSPERO__)
++/* Exported by libkernel, missing from the SDK's pthread_np.h. */
++int pthread_getname_np(pthread_t thread, char* name, size_t len);
++
++int uv__thread_getname(uv_thread_t* tid, char* name, size_t size) {
++  char thread_name[UV_PTHREAD_MAX_NAMELEN_NP];
++  int r;
++
++  thread_name[0] = '\0';
++  r = pthread_getname_np(*tid, thread_name, sizeof(thread_name));
++  if (r != 0)
++    return UV__ERR(r);
++
++  thread_name[sizeof(thread_name) - 1] = '\0';
++  strncpy(name, thread_name, size - 1);
++  name[size - 1] = '\0';
++  return 0;
++}
+ #elif defined(__OpenBSD__)
+ int uv__thread_getname(uv_thread_t* tid, char* name, size_t size) {
+   char thread_name[UV_PTHREAD_MAX_NAMELEN_NP];
