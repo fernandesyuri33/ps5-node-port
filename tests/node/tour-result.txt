@@ -1,22 +1,21 @@
 node v24.11.1, v8 13.6.233.10-node.28, uv 1.51.0
-up 0.130 s when the script started
+up 0.150 s when the script started
 ok    process: pid N, cwd /, execPath node, argv 2, env 0 (2 ms)
-ok    memoryUsage: rss 70 MiB, heap 4 MiB (0 ms)
-ok    os: cpus 16, total 8.0 GiB, free 8.0 GiB, FreeBSD, 0.0-prototype, LE, hostname=, userInfo throws ERR_SYSTEM_ERROR, homedir throws ERR_SYSTEM_ERROR, tmpdir=/tmp, loadavg=[0,0,0], uptime=15997, availableParallelism=16 (8 ms)
-ok    timers and promises: 50 ms timer took 51.4 ms (52 ms)
+ok    memoryUsage: rss 113 MiB, heap 4 MiB (0 ms)
+ok    os: cpus 16, total 8.0 GiB, free 8.0 GiB, FreeBSD, 0.0-prototype, LE, hostname=, userInfo throws ERR_SYSTEM_ERROR, homedir throws ERR_SYSTEM_ERROR, tmpdir=/tmp, loadavg=[0,0,0], uptime=24560, availableParallelism=16 (7 ms)
+ok    timers and promises: 50 ms timer took 51.0 ms (51 ms)
 ok    fs sync: size 12, mode 100666 (29 ms)
-ok    fs promises and streams: 4 MiB written, piped and read (330 ms)
-ok    zlib: 400000 -> gzip 430, brotli 18 (62 ms)
-ok    net loopback: echo on port 55944 (28 ms)
-ok    http loopback and fetch: http.get and fetch (138 ms)
+ok    fs promises and streams: 4 MiB written, piped and read (376 ms)
+ok    zlib: 400000 -> gzip 430, brotli 18 (66 ms)
+ok    net loopback: echo on port 63932 (21 ms)
+ok    http loopback and fetch: http.get and fetch (189 ms)
 ok    dns lookup localhost: {"address":"127.0.0.1","family":4} (9 ms)
-ok    worker thread: fib(27) in a worker (94 ms)
-ok    webassembly: add(40, 2) = 42 (2 ms)
-ok    esm dynamic import: x = 42, path.sep "/" (14 ms)
-FAIL  globals: ERR_NO_CRYPTO Node.js is not compiled with OpenSSL crypto support
-FAIL  crypto module: ERR_NO_CRYPTO Node.js is not compiled with OpenSSL crypto support
-ok    cpu: fib(35): 9227465 in 132 ms (133 ms)
-ok    cpu: sort 1e6 numbers: 110 ms (128 ms)
-ok    cpu: JSON round trip: 5.7 MiB, 100000 items, 229 ms (378 ms)
-done: 16 of 18 ok, total 1435 ms
-failed: globals, crypto module
+ok    worker thread: fib(27) in a worker (95 ms)
+ok    webassembly: add(40, 2) = 42 (1 ms)
+ok    esm dynamic import: x = 42, path.sep "/" (16 ms)
+ok    globals: structuredClone true, URL 1, TextDecoder ok, Intl object, crypto object, AbortController function (3 ms)
+ok    crypto module: sha256 ca978112 (2 ms)
+ok    cpu: fib(35): 9227465 in 138 ms (138 ms)
+ok    cpu: sort 1e6 numbers: 106 ms (129 ms)
+ok    cpu: JSON round trip: 5.7 MiB, 100000 items, 229 ms (310 ms)
+done: 18 of 18 ok, total 1475 ms

@@ -1,0 +1,16 @@
+node v24.11.1, openssl 3.5.4, icu 77.1, unicode 16.0, cldr 47.0, tz 2025b
+up 0.176 s when the script started, rss 113 MiB
+clock 2026-12-24T18:29:45.804Z
+ok    globals: 14 present, hardwareConcurrency 16 (128 ms)
+ok    hash: sha256 ok, hmac f9bef091, 52 hashes, 134 ciphers (3 ms)
+ok    random: uuid 3ec7b6ad-eaf9-4a54-b0ef-8feb8a07c938, int 381 (2 ms)
+ok    cipher: aes-256-gcm round trip (2 ms)
+ok    sign and verify: ed25519 and rsa-2048 in 39 ms (40 ms)
+ok    pbkdf2 and scrypt: pbkdf2 100k in 25 ms (32 bytes), scrypt in 68 ms (94 ms)
+ok    webcrypto: subtle digest ok, key AES-GCM (8 ms)
+ok    sha256 speed: 64 MiB in 51 ms, 1252 MiB/s (121 ms)
+ok    intl: quinta-feira, 24 de dezembro de 2026 às 12:30 | R$ 1.234.567,89 | 1.234.567,891 | aäz | other | 4 segments | i | 1 (50 ms)
+ok    tls loopback: ping over TLSv1.3 TLS_AES_256_GCM_SHA384, 24 ms (73 ms)
+ok    https loopback: secure /x (38 ms)
+ok    https to the internet: status 200, 577 bytes, 121 ms, 146 bundled roots (122 ms)
+done: 12 of 12 ok, total 714 ms

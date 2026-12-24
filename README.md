@@ -4,12 +4,14 @@ An attempt to run Node.js on a PlayStation 5 as a payload, built with the
 [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk). It starts from a
 console that is already unlocked; nothing here unlocks one.
 
-**Status: Node.js 24.11.1 starts on the console and runs scripts
-(2026-12-24).** A first build, without OpenSSL, ICU and the inspector,
-passed 16 of 18 checks of a first tour: files, streams, zlib, TCP and HTTP
-on loopback, `fetch`, DNS, a worker thread, WebAssembly, ES modules. It is
-a first run, not a usable Node: crypto and `Intl` are being built,
-starting processes is untested, and no real test suite has run on it.
+**Status: Node.js 24.11.1 runs on the console, with crypto, HTTPS and
+`Intl` (2026-12-24).** The build with OpenSSL and ICU passed 18 of 18
+checks of a first tour (files, streams, zlib, TCP and HTTP on loopback,
+`fetch`, DNS, a worker thread, WebAssembly, ES modules) and 12 of 12 of
+a second one (hashes, ciphers, signatures, WebCrypto, `Intl`, TLS, and
+an HTTPS request to the internet). It is not a usable Node yet: it
+cannot start other programs, arguments reach it through one file on the
+console, and no real package or test suite has run on it.
 
 It is the companion of [ps5-worker](https://github.com/fernandesyuri33/ps5-worker),
 which runs jobs on the console for agents on a PC and holds the probes
@@ -25,7 +27,7 @@ phase 7 of `ROADMAP.md` there).
 | `patches/node-24.11.1.patch` | Changes to the Node.js 24.11.1 source tree: the same libuv changes, two gyp files, five V8 files, and a `main` that reads its arguments from a file |
 | `tests/libuv/` | How libuv's own tests were run on the console, the list that was run, and the verdict per test |
 | `samples/v8-hello/` | The first V8 program that ran on the console, how to build it, and its output |
-| `tests/node/` | A first tour of Node on the console, its result, and how a Node payload gets its arguments |
+| `tests/node/` | Two tours of Node on the console (the basics; crypto, `Intl` and HTTPS), their results, and how a Node payload gets its arguments |
 
 ## What was measured on the console
 
@@ -109,10 +111,10 @@ git apply /path/to/ps5-node-port/patches/node-24.11.1.patch
 make -C out BUILDTYPE=Release -j8
 ```
 
-The result is `out/Release/node`, an ELF to send to the console as a
-payload. The build that ran on the console had
-`--without-intl --without-ssl` added to `configure-node.sh`; the one
-with OpenSSL and ICU has not run there yet.
+The result is `out/Release/node`, a 126 MB ELF to send to the console
+as a payload. This is the build that ran on the console. An earlier one
+had `--without-intl --without-ssl` added to `configure-node.sh` and came
+to 79 MB.
 
 Things learned on the way, so nobody has to learn them twice:
 
@@ -154,8 +156,8 @@ Things learned on the way, so nobody has to learn them twice:
 
 ## Open questions
 
-- Crypto, HTTPS and `Intl` on the console: the build with OpenSSL and
-  ICU has not run there yet.
+- A real package with its tests: nothing from npm has run on the
+  console yet.
 - How a Node.js on the console starts other programs. `execve` is
   refused, so stock `child_process` fails (tried once, see
   `tests/node/README.md`); `fork` and worker threads work.
