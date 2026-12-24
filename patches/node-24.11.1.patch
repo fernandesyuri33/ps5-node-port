@@ -511,11 +511,251 @@ index 9581df6..1699545 100644
  # define V8_HAS_ATTRIBUTE_PRESERVE_MOST (__has_attribute(preserve_most))
  #endif
  # define V8_HAS_ATTRIBUTE_VISIBILITY (__has_attribute(visibility))
+diff --git a/deps/v8/src/base/build_config.h b/deps/v8/src/base/build_config.h
+index 207f46b..450b128 100644
+--- a/deps/v8/src/base/build_config.h
++++ b/deps/v8/src/base/build_config.h
+@@ -85,10 +85,11 @@ constexpr int kRegularPageSize = 1 << kPageSizeBits;
+     (defined(V8_OS_ANDROID) &&                                       \
+      (defined(V8_HOST_ARCH_ARM64) || defined(V8_HOST_ARCH_X64))) ||  \
+     defined(V8_HOST_ARCH_LOONG64) || defined(V8_HOST_ARCH_MIPS64) || \
+-    defined(V8_OS_IOS)
++    defined(V8_OS_IOS) || defined(__PROSPERO__)
+ // Android 64 bit has experimental support for 16kB pages.
+ // MacOS & iOS on arm64 uses 16kB pages.
+ // LOONG64 and MIPS64 also use 16kB pages.
++// PS5 port: the console uses 16kB pages.
+ constexpr int kMinimumOSPageSize = 16 * 1024;
+ #elif defined(V8_OS_LINUX) && !defined(V8_OS_ANDROID) && \
+     (defined(V8_HOST_ARCH_ARM64) || defined(V8_HOST_ARCH_PPC64))
+diff --git a/deps/v8/src/base/platform/platform-posix.cc b/deps/v8/src/base/platform/platform-posix.cc
+index 5c93b3a..0b175ce 100644
+--- a/deps/v8/src/base/platform/platform-posix.cc
++++ b/deps/v8/src/base/platform/platform-posix.cc
+@@ -178,6 +178,13 @@ void* Allocate(void* hint, size_t size, OS::MemoryPermission access,
+   int prot = GetProtectionFromMemoryPermission(access);
+   int flags = GetFlagsForMemoryPermission(access, page_type);
+   void* result = mmap(hint, size, prot, flags, kMmapFd, kMmapFdOffset);
++#if defined(__PROSPERO__)
++  // PS5 port: a hint the console cannot honour is an error there, not a
++  // suggestion. Ask again without one.
++  if (result == MAP_FAILED && hint != nullptr) {
++    result = mmap(nullptr, size, prot, flags, kMmapFd, kMmapFdOffset);
++  }
++#endif
+   if (result == MAP_FAILED) return nullptr;
+ 
+ #if V8_OS_LINUX && V8_ENABLE_PRIVATE_MAPPING_FORK_OPTIMIZATION
+@@ -351,7 +358,13 @@ void* OS::GetRandomMmapAddr() {
+   raw_addr &= 0x007fffff0000ULL;
+   raw_addr += 0x7e8000000000ULL;
+ #else
+-#if V8_TARGET_ARCH_X64
++#if defined(__PROSPERO__)
++  // PS5 port: the console refuses a hint at 2^40 or above with ENOMEM, and
++  // does not fall back to another address. Hints up to 2^36 were accepted.
++  // Keep the hint between 32 and 64 GiB, on a 16 KiB page boundary.
++  raw_addr &= uint64_t{0x7FFFFC000};
++  raw_addr += uint64_t{0x800000000};
++#elif V8_TARGET_ARCH_X64
+   // Currently available CPUs have 48 bits of virtual addressing.  Truncate
+   // the hint address to 46 bits to give the kernel a fighting chance of
+   // fulfilling our placement request.
+diff --git a/deps/v8/src/wasm/std-object-sizes.h b/deps/v8/src/wasm/std-object-sizes.h
+index c8dc85e..09d555d 100644
+--- a/deps/v8/src/wasm/std-object-sizes.h
++++ b/deps/v8/src/wasm/std-object-sizes.h
+@@ -68,7 +68,9 @@ inline size_t ContentSize(const std::unordered_set<T, Hash>& set) {
+ // When one of these checks fails, that probably means you've added fields to
+ // a class guarded by it. Update the respective EstimateCurrentMemoryConsumption
+ // function accordingly, and then update the check's expected size.
+-#if V8_TARGET_ARCH_X64 && defined(__clang__) && V8_TARGET_OS_LINUX &&          \
++// PS5 port: defined(), because the macro is empty when v8config.h derives it.
++#if V8_TARGET_ARCH_X64 && defined(__clang__) &&                                \
++    defined(V8_TARGET_OS_LINUX) &&                                             \
+     !V8_USE_ADDRESS_SANITIZER && !V8_USE_MEMORY_SANITIZER && defined(DEBUG) && \
+     V8_COMPRESS_POINTERS && !defined(V8_GC_MOLE) && defined(_LIBCPP_VERSION)
+ #define UPDATE_WHEN_CLASS_CHANGES(classname, size)                       \
+diff --git a/deps/v8/src/wasm/wasm-objects.cc b/deps/v8/src/wasm/wasm-objects.cc
+index 91ebf45..96e971f 100644
+--- a/deps/v8/src/wasm/wasm-objects.cc
++++ b/deps/v8/src/wasm/wasm-objects.cc
+@@ -2,7 +2,11 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-#if V8_TARGET_OS_LINUX
++// PS5 port: without V8_HAVE_TARGET_OS, the macro below only exists once
++// v8config.h has derived it from the host system, and it is then empty.
++#include "include/v8config.h"
++
++#ifdef V8_TARGET_OS_LINUX
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ // `sys/mman.h defines `MAP_TYPE`, but `MAP_TYPE` also gets defined within V8.
+@@ -1329,7 +1333,7 @@ DirectHandle<JSArrayBuffer> WasmMemoryObject::ToResizableBuffer(
+ 
+ MaybeDirectHandle<WasmMemoryMapDescriptor>
+ WasmMemoryMapDescriptor::NewFromAnonymous(Isolate* isolate, size_t length) {
+-#if V8_TARGET_OS_LINUX
++#ifdef V8_TARGET_OS_LINUX  // PS5 port: the macro may be empty
+   CHECK(v8_flags.experimental_wasm_memory_control);
+   DirectHandle<JSFunction> descriptor_ctor(
+       isolate->native_context()->wasm_memory_map_descriptor_constructor(),
+@@ -1371,7 +1375,7 @@ WasmMemoryMapDescriptor::NewFromFileDescriptor(Isolate* isolate,
+ 
+ size_t WasmMemoryMapDescriptor::MapDescriptor(
+     DirectHandle<WasmMemoryObject> memory, size_t offset) {
+-#if V8_TARGET_OS_LINUX
++#ifdef V8_TARGET_OS_LINUX  // PS5 port: the macro may be empty
+   CHECK(v8_flags.experimental_wasm_memory_control);
+   if (memory->array_buffer()->is_shared()) {
+     // TODO(ahaas): Handle concurrent calls to `MapDescriptor`. To prevent
+@@ -1417,7 +1421,7 @@ size_t WasmMemoryMapDescriptor::MapDescriptor(
+ }
+ 
+ bool WasmMemoryMapDescriptor::UnmapDescriptor() {
+-#if V8_TARGET_OS_LINUX
++#ifdef V8_TARGET_OS_LINUX  // PS5 port: the macro may be empty
+   CHECK(v8_flags.experimental_wasm_memory_control);
+   DisallowGarbageCollection no_gc;
+ 
+diff --git a/src/node.cc b/src/node.cc
+index 31439d0..0fef172 100644
+--- a/src/node.cc
++++ b/src/node.cc
+@@ -1512,6 +1512,11 @@ bool LoadSnapshotData(const SnapshotData** snapshot_data_ptr) {
+   return true;
+ }
+ 
++#if defined(__PROSPERO__)
++// PS5 port: set by the launcher in node_main.cc before Start() is called.
++uint64_t ps5_process_init_flags = ProcessInitializationFlags::kNoFlags;
++#endif
++
+ static ExitCode StartInternal(int argc, char** argv) {
+   CHECK_GT(argc, 0);
+ 
+@@ -1520,7 +1525,13 @@ static ExitCode StartInternal(int argc, char** argv) {
+ 
+   std::shared_ptr<InitializationResultImpl> result =
+       InitializeOncePerProcessInternal(
+-          std::vector<std::string>(argv, argv + argc));
++          std::vector<std::string>(argv, argv + argc)
++#if defined(__PROSPERO__)
++              ,
++          static_cast<ProcessInitializationFlags::Flags>(
++              ps5_process_init_flags)
++#endif
++      );
+   for (const std::string& error : result->errors()) {
+     FPrintF(stderr, "%s: %s\n", result->args().at(0), error);
+   }
+diff --git a/src/node_main.cc b/src/node_main.cc
+index 3295121..af52859 100644
+--- a/src/node_main.cc
++++ b/src/node_main.cc
+@@ -90,6 +90,95 @@ int wmain(int argc, wchar_t* wargv[]) {
+   // Now that conversion is done, we can finally start.
+   return node::Start(argc, argv);
+ }
++#elif defined(__PROSPERO__)
++// PS5 port. A payload is started with no arguments and no environment, so
++// both come from a text file: one argument per line, in order. Lines that
++// start with --ps5- are for this launcher and are not passed on:
++//
++//   --ps5-env=NAME=value   set an environment variable
++//   --ps5-cwd=DIR          change to DIR before starting
++//   --ps5-signals          let Node install its usual signal handlers
++//   --ps5-rlimit           let Node raise the open file limit
++//
++// Without the last two, Node starts without touching signal handlers or
++// resource limits.
++
++#include <unistd.h>
++
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <string>
++#include <vector>
++
++#ifndef PS5_NODE_ARGS_FILE
++#define PS5_NODE_ARGS_FILE "/data/ps5-node/args"
++#endif
++
++namespace node {
++extern uint64_t ps5_process_init_flags;
++}
++
++int main(int, char*[]) {
++  std::vector<std::string> args = {"node"};
++  uint64_t flags = node::ProcessInitializationFlags::kNoDefaultSignalHandling |
++                   node::ProcessInitializationFlags::kNoAdjustResourceLimits;
++
++  std::ifstream file(PS5_NODE_ARGS_FILE);
++  if (!file) {
++    fprintf(stderr, "node: cannot read %s\n", PS5_NODE_ARGS_FILE);
++    return 9;
++  }
++  for (std::string line; std::getline(file, line);) {
++    if (!line.empty() && line.back() == '\r') line.pop_back();
++    if (line.empty()) continue;
++    if (line.rfind("--ps5-env=", 0) == 0) {
++      std::string pair = line.substr(10);
++      size_t eq = pair.find('=');
++      if (eq == std::string::npos || eq == 0) {
++        fprintf(stderr, "node: bad line in %s: %s\n", PS5_NODE_ARGS_FILE,
++                line.c_str());
++        return 9;
++      }
++      setenv(pair.substr(0, eq).c_str(), pair.substr(eq + 1).c_str(), 1);
++    } else if (line.rfind("--ps5-cwd=", 0) == 0) {
++      if (chdir(line.c_str() + 10) != 0) {
++        fprintf(stderr, "node: cannot change to %s\n", line.c_str() + 10);
++        return 9;
++      }
++    } else if (line == "--ps5-signals") {
++      flags &= ~uint64_t{
++          node::ProcessInitializationFlags::kNoDefaultSignalHandling};
++    } else if (line == "--ps5-rlimit") {
++      flags &=
++          ~uint64_t{node::ProcessInitializationFlags::kNoAdjustResourceLimits};
++    } else if (line.rfind("--ps5-", 0) == 0) {
++      fprintf(stderr, "node: unknown launcher line in %s: %s\n",
++              PS5_NODE_ARGS_FILE, line.c_str());
++      return 9;
++    } else {
++      args.push_back(line);
++    }
++  }
++  node::ps5_process_init_flags = flags;
++
++  // Node keeps pointers into argv and expects one contiguous block, as the
++  // system would have passed it.
++  size_t total = 0;
++  for (const std::string& arg : args) total += arg.size() + 1;
++  char* block = static_cast<char*>(malloc(total));
++  char** argv = static_cast<char**>(malloc((args.size() + 1) * sizeof(char*)));
++  if (block == nullptr || argv == nullptr) return 9;
++  char* at = block;
++  for (size_t i = 0; i < args.size(); i++) {
++    memcpy(at, args[i].c_str(), args[i].size() + 1);
++    argv[i] = at;
++    at += args[i].size() + 1;
++  }
++  argv[args.size()] = nullptr;
++  return node::Start(static_cast<int>(args.size()), argv);
++}
+ #else
+ // UNIX
+ 
 diff --git a/tools/v8_gypfiles/v8.gyp b/tools/v8_gypfiles/v8.gyp
-index 8c3a558..a84c72c 100644
+index 8c3a558..2fb1001 100644
 --- a/tools/v8_gypfiles/v8.gyp
 +++ b/tools/v8_gypfiles/v8.gyp
-@@ -1596,19 +1596,41 @@
+@@ -1596,19 +1596,42 @@
          },
           ],
          ['OS=="freebsd"', {
@@ -529,6 +769,7 @@ index 8c3a558..a84c72c 100644
 +                'libraries': [
 +                  '-ldl',
 +                  '-lrt',
++                  '-latomic',
 +                ],
 +              }],
 +              ['_toolset=="host" and host_os!="linux"', {

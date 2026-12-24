@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Compiler for building programs for the PS5 with the payload SDK.
 # Adds the port's headers, and when linking puts the corrected system call
-# stubs ahead of everything so the SDK's own are never pulled in.
+# stubs ahead of everything so the SDK's own are never pulled in. It also
+# adds the port's lib directory, which holds empty libm, libutil and libkvm:
+# build files written for FreeBSD ask for them, and the SDK has none (its
+# C library already carries the math functions), and libps5port.a, with
+# the few functions the SDK declares but does not provide.
 set -e
 HERE="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 PORT="$(realpath "${HERE}/..")"
@@ -23,6 +27,6 @@ for ARG in "$@"; do
 done
 
 if [[ $LINKING == 1 && $HAS_INPUT == 1 ]]; then
-  exec "$DRIVER" -I "${PORT}/include" "${PORT}/lib/ps5-syscalls.o" "$@"
+  exec "$DRIVER" -I "${PORT}/include" -L "${PORT}/lib" "${PORT}/lib/ps5-syscalls.o" "$@" -lps5port
 fi
 exec "$DRIVER" -I "${PORT}/include" "$@"

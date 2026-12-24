@@ -4,10 +4,12 @@ An attempt to run Node.js on a PlayStation 5 as a payload, built with the
 [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk). It starts from a
 console that is already unlocked; nothing here unlocks one.
 
-**Status: libuv works on the console; V8 and Node.js have not run there
-yet.** Node 24.11.1 is being built on the PC with the patches below, and
-that build has not finished without errors. Nothing in this repository is
-a working Node.js.
+**Status: Node.js 24.11.1 starts on the console and runs scripts
+(2026-12-24).** A first build, without OpenSSL, ICU and the inspector,
+passed 16 of 18 checks of a first tour: files, streams, zlib, TCP and HTTP
+on loopback, `fetch`, DNS, a worker thread, WebAssembly, ES modules. It is
+a first run, not a usable Node: crypto and `Intl` are being built,
+starting processes is untested, and no real test suite has run on it.
 
 It is the companion of [ps5-worker](https://github.com/fernandesyuri33/ps5-worker),
 which runs jobs on the console for agents on a PC and holds the probes
@@ -20,9 +22,10 @@ phase 7 of `ROADMAP.md` there).
 | --- | --- |
 | `kit/` | A compiler wrapper for the SDK (`bin/ps5-cc`, `bin/ps5-c++`), a replacement for the SDK's system call stubs, a stand-in `<malloc.h>`, and `configure-node.sh` |
 | `patches/libuv-1.51.0.patch` | Changes to libuv 1.51.0 (tag `v1.51.0`) |
-| `patches/node-24.11.1.patch` | Changes to the Node.js 24.11.1 source tree: the same libuv changes, two gyp files, one line of V8 |
+| `patches/node-24.11.1.patch` | Changes to the Node.js 24.11.1 source tree: the same libuv changes, two gyp files, five V8 files, and a `main` that reads its arguments from a file |
 | `tests/libuv/` | How libuv's own tests were run on the console, the list that was run, and the verdict per test |
-| `samples/v8-hello/` | The first V8 program meant for the console. Written, not yet built or run |
+| `samples/v8-hello/` | The first V8 program that ran on the console, how to build it, and its output |
+| `tests/node/` | A first tour of Node on the console, its result, and how a Node payload gets its arguments |
 
 ## What was measured on the console
 
@@ -43,6 +46,17 @@ Firmware 14.10, SDK v0.50.
   program the usual way.
 - A 4 GiB address reservation works and pages can go between writable
   and executable; a 16 GiB reservation is refused.
+- V8 13.6 runs, with the JIT and WebAssembly, after two changes for
+  things the console does differently:
+  - its pages are 16 KiB, and V8 assumes 4 KiB for x64 when it aligns
+    data it later makes read-only (`build_config.h`). The start-up
+    snapshot made on a PC with 4 KiB pages loads as it is;
+  - `mmap` with an address hint at 2^40 or above fails with `ENOMEM`
+    instead of picking another address; hints up to 2^36 were honoured.
+    V8 picks random hints up to 2^46, so the patch keeps them between
+    32 and 64 GiB and retries without a hint (`platform-posix.cc`).
+- Node 24.11.1 runs: see `tests/node/README.md` for the checks, the
+  timings against a PC and what was left out on purpose.
 
 ## The system call stubs
 
@@ -71,7 +85,7 @@ a Linux PC.
 
 ```bash
 export PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk
-make -C kit                      # builds kit/lib/ps5-syscalls.o
+make -C kit                      # builds kit/lib: the stubs and a few stand-ins
 ```
 
 libuv alone:
@@ -86,7 +100,7 @@ cmake --build build --target uv_a
 Link programs that use it with `kit/bin/ps5-cc`, so the replacement
 stubs come first.
 
-Node.js, as far as it goes today:
+Node.js:
 
 ```bash
 # in an unpacked node-v24.11.1 source tree
@@ -94,6 +108,11 @@ git apply /path/to/ps5-node-port/patches/node-24.11.1.patch
 /path/to/ps5-node-port/kit/configure-node.sh
 make -C out BUILDTYPE=Release -j8
 ```
+
+The result is `out/Release/node`, an ELF to send to the console as a
+payload. The build that ran on the console had
+`--without-intl --without-ssl` added to `configure-node.sh`; the one
+with OpenSSL and ICU has not run there yet.
 
 Things learned on the way, so nobody has to learn them twice:
 
@@ -107,16 +126,39 @@ Things learned on the way, so nobody has to learn them twice:
   console.
 - The SDK's compiler refuses V8's `preserve_most` calling convention; it
   is switched off for the console in `v8config.h`.
+- For a target system V8 does not know, `V8_TARGET_OS_LINUX` is derived
+  from the PC and is defined empty, so `#if V8_TARGET_OS_LINUX` in two
+  wasm files does not preprocess. The patch changes those to
+  `#ifdef`/`defined()`.
+- Do not pass `V=0` to make: gyp's Makefile tests `ifdef V`, so any
+  value means verbose, and the log grows to gigabytes.
+- Keep the source tree under a short path. The rule that archives
+  `libv8_base_without_compiler.a` puts about 900 absolute object paths
+  in one shell argument, and Linux limits a single argument to 128 KiB
+  ("printf: Argument list too long"). If the tree is already built under
+  a long path, a short symbolic link to `out` plus
+  `make builddir_name=/short/link` gets around it.
+- The host tool `mksnapshot` needs `-latomic` with clang and libstdc++;
+  the patch adds it in `v8.gyp`.
+- Node links `-lm -lutil -lkvm`, which the SDK does not have as separate
+  libraries (the math functions are in its libc). The kit makes empty
+  ones, plus stand-ins for `dl_iterate_phdr` and `initgroups`.
+- After editing a `.gyp` file, run `configure-node.sh` again; otherwise
+  make tries to regenerate the Makefile through `./configure.py` with
+  the wrong interpreter and stops.
+- A change in V8's base library relinks the host tools, they regenerate
+  headers, and nearly all of V8 compiles again for both systems. To try
+  a change in one file, take its compile command from
+  `out/.deps/<path>.o.d` and run it by hand.
 - The whole build takes hours on a desktop PC and several GB of disk.
 
 ## Open questions
 
-- Whether V8 runs at all on the console: its pages are 16 KiB while the
-  startup snapshot is made on a PC with 4 KiB pages, and V8 has no
-  FreeBSD target of its own, so the PC-side tools treat the target as
-  Linux.
+- Crypto, HTTPS and `Intl` on the console: the build with OpenSSL and
+  ICU has not run there yet.
 - How a Node.js on the console starts other programs, given that
-  `execve` is refused.
+  `execve` is refused. `child_process` has not been tried.
+- Arguments and environment per job, instead of one file on the console.
 - A `node_modules` laid out with symbolic links (pnpm) cannot be copied
   to `/data` as it is.
 
