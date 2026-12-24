@@ -5,7 +5,16 @@
 # adds the port's lib directory, which holds empty libm, libutil and libkvm:
 # build files written for FreeBSD ask for them, and the SDK has none (its
 # C library already carries the math functions), and libps5port.a, with
-# the few functions the SDK declares but does not provide.
+# the few functions the SDK declares but does not provide. It sends every
+# call that maps memory or loads a library through the port's lock
+# (src/ps5-vmlock.c): the SDK does those through kernel helpers that two
+# threads must not use at once. Last, it sends malloc and friends to
+# mimalloc, linked into the program (src/ps5-malloc.c): the console's own
+# allocator gets very slow with more than one thread. PS5_NO_MIMALLOC=1 in
+# the environment links without it, to compare. PS5_FAULT_REPORT=1 adds
+# the object that prints where a fault happened (src/ps5-fault.c), and
+# PS5_VM_TRACK=1 the one that counts the separate pieces of mapped memory
+# (src/ps5-vmtrack.c).
 set -e
 HERE="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 PORT="$(realpath "${HERE}/..")"
@@ -27,6 +36,23 @@ for ARG in "$@"; do
 done
 
 if [[ $LINKING == 1 && $HAS_INPUT == 1 ]]; then
-  exec "$DRIVER" -I "${PORT}/include" -L "${PORT}/lib" "${PORT}/lib/ps5-syscalls.o" "$@" -lps5port
+  WRAP=()
+  for NAME in mmap munmap mprotect madvise dlopen dlsym dlclose dladdr; do
+    WRAP+=("-Wl,--wrap=${NAME}")
+  done
+  ALLOC=()
+  if [[ -z "${PS5_NO_MIMALLOC:-}" ]]; then
+    ALLOC=("${PORT}/lib/ps5-malloc.o" "${PORT}/lib/mimalloc.o")
+    for NAME in malloc calloc realloc free posix_memalign aligned_alloc malloc_usable_size; do
+      WRAP+=("-Wl,--wrap=${NAME}")
+    done
+  fi
+  if [[ -n "${PS5_FAULT_REPORT:-}" ]]; then
+    ALLOC+=("${PORT}/lib/ps5-fault.o")
+  fi
+  if [[ -n "${PS5_VM_TRACK:-}" ]]; then
+    ALLOC+=("${PORT}/lib/ps5-vmtrack.o")
+  fi
+  exec "$DRIVER" -I "${PORT}/include" -L "${PORT}/lib" "${PORT}/lib/ps5-syscalls.o" "${PORT}/lib/ps5-vmlock.o" "${ALLOC[@]}" "${WRAP[@]}" "$@" -lps5port
 fi
 exec "$DRIVER" -I "${PORT}/include" "$@"

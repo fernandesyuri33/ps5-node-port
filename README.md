@@ -12,9 +12,8 @@ a second one (hashes, ciphers, signatures, WebCrypto, `Intl`, TLS, and
 an HTTPS request to the internet). It runs from a copy stored on the
 console, each job with its own arguments, and the TypeScript 5.9
 compiler runs on it. vitest runs a small TypeScript package's tests on
-it, one test thread at a time. It is not a usable Node yet: it cannot
-start other programs, a second test thread does not start next to the
-bundler, and no project of real size has run on it.
+it in one, two or four test threads. It is not a usable Node yet: it
+cannot start other programs, and no project of real size has run on it.
 
 It is the companion of [ps5-worker](https://github.com/fernandesyuri33/ps5-worker),
 which runs jobs on the console for agents on a PC and holds the probes
@@ -25,12 +24,13 @@ phase 7 of `ROADMAP.md` there).
 
 | Path | What it is |
 | --- | --- |
-| `kit/` | A compiler wrapper for the SDK (`bin/ps5-cc`, `bin/ps5-c++`), a replacement for the SDK's system call stubs, a stand-in `<malloc.h>`, and `configure-node.sh` |
+| `kit/` | A compiler wrapper for the SDK (`bin/ps5-cc`, `bin/ps5-c++`) and what it links into every program: a replacement for the SDK's system call stubs, a lock around memory mapping, an allocator that works with threads (mimalloc, downloaded by a script), a stand-in `<malloc.h>`; and `configure-node.sh`. See `kit/README.md` |
 | `patches/libuv-1.51.0.patch` | Changes to libuv 1.51.0 (tag `v1.51.0`) |
-| `patches/node-24.11.1.patch` | Changes to the Node.js 24.11.1 source tree: the same libuv changes, two gyp files, five V8 files, a `main` that reads its arguments from a file, and a smaller code range for worker threads |
+| `patches/node-24.11.1.patch` | Changes to the Node.js 24.11.1 source tree: the same libuv changes, two gyp files, five V8 files (page size, address hints, how much a WebAssembly memory reserves), a `main` that reads its arguments from a file, and a smaller code range for worker threads |
 | `tests/libuv/` | How libuv's own tests were run on the console, the list that was run, and the verdict per test |
 | `samples/v8-hello/` | The first V8 program that ran on the console, how to build it, and its output |
-| `tests/node/` | Two tours of Node on the console (the basics; crypto, `Intl` and HTTPS), their results, how a Node payload gets its arguments, and what was measured about worker threads, files and TypeScript |
+| `tests/kit/` | Tests of the kit: one script for a PC, two small programs for the console |
+| `tests/node/` | Two tours of Node on the console (the basics; crypto, `Intl` and HTTPS), their results, how a Node payload gets its arguments, and what was measured about worker threads, memory, files and TypeScript |
 | `tests/vitest/` | A small TypeScript package with 51 vitest tests, the script that prepares its `node_modules` for the console, and what happened when it ran there |
 | `tools/` | `unpack.js` unpacks a `.tar` or `.tar.gz` with Node alone, which is how a whole directory gets to the console; `tree-hash.js` says whether it arrived whole |
 
@@ -62,6 +62,7 @@ Firmware 14.10, SDK v0.50.
     instead of picking another address; hints up to 2^36 were honoured.
     V8 picks random hints up to 2^46, so the patch keeps them between
     32 and 64 GiB and retries without a hint (`platform-posix.cc`).
+    Since then the kit drops address wishes altogether (see below).
 - Node 24.11.1 runs: see `tests/node/README.md` for the checks, the
   timings against a PC and what was left out on purpose. From there
   too:
@@ -74,6 +75,26 @@ Firmware 14.10, SDK v0.50.
     reading is as quick as on a PC;
   - the TypeScript 5.9.3 compiler runs; TypeScript 7, a native program,
     cannot.
+- A process has about 6.8 GiB for everything it maps, reserved or used,
+  when the console chooses the addresses. Four things about memory and
+  threads follow from measurements, and the kit or the patch deals with
+  each (`kit/README.md`, `tests/node/README.md`):
+  - a WebAssembly memory reserved its whole maximum, 4 GiB for a module
+    that declares none; a memory that is not shared now reserves what
+    it starts with;
+  - the SDK makes memory executable through kernel helpers that two
+    threads must not use at once, and a request can be refused by
+    mistake; the kit locks and repeats;
+  - the console's `malloc` takes 0.26 µs for a small block with one
+    thread and 117 µs with four; the kit links mimalloc (0.06 µs with
+    four);
+  - a mapping at an address of the program's choice, away from the
+    others, costs far more than its size, and V8 maps every 256 KiB
+    heap page that way; the kit lets the console place them. A 1 GiB
+    JavaScript heap then holds where it died near 700 MiB.
+- With those, vitest passes the 51-test demo with four test threads
+  (1.28 s with one reused thread, 2.7 s with four fresh ones), sixteen
+  worker threads start, and 3 GiB of buffers are written and read back.
 
 ## The system call stubs
 
@@ -102,7 +123,9 @@ a Linux PC.
 
 ```bash
 export PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk
-make -C kit                      # builds kit/lib: the stubs and a few stand-ins
+kit/get-mimalloc.sh              # once: downloads mimalloc 2.5.6, checks its hash
+make -C kit                      # builds kit/lib
+tests/kit/pc/run.sh              # optional: the kit's tests that run on a PC
 ```
 
 libuv alone:
@@ -115,7 +138,7 @@ cmake --build build --target uv_a
 ```
 
 Link programs that use it with `kit/bin/ps5-cc`, so the replacement
-stubs come first.
+stubs come first and the lock and the allocator are linked in.
 
 Node.js:
 
@@ -167,19 +190,22 @@ Things learned on the way, so nobody has to learn them twice:
   headers, and nearly all of V8 compiles again for both systems. To try
   a change in one file, take its compile command from
   `out/.deps/<path>.o.d` and run it by hand.
+- A change in the kit alone (`kit/src/`) needs no compiling in the Node
+  tree: `make -C kit`, remove `out/Release/node`, and make links it
+  again in under a minute.
 - The whole build takes hours on a desktop PC and several GB of disk.
 
 ## Open questions
 
-- Why vitest gets one test thread only: next to the bundler's
-  WebAssembly build, two more worker threads fail to reserve their code
-  range, although sixteen start without it (`tests/vitest/README.md`).
 - A project of real size and with dependencies of its own: only a
   51-test demo has run.
+- What four threads still lose: they do 1.4 to 1.9 times the work of
+  one. The kit's lock is part of it.
+- What exactly the console charges for a mapping that stands alone, and
+  whether mappings outside the 6.8 GiB window come out of the same
+  total.
 - Where the 6.3 s before Node starts go, and whether a smaller ELF or a
   different way of loading shortens them.
-- How much address space a payload may reserve, and what the console
-  counts against it.
 - How a Node.js on the console starts other programs. `execve` is
   refused, so stock `child_process` fails (tried once, see
   `tests/node/README.md`); `fork` and worker threads work.
@@ -194,4 +220,6 @@ No exploits, no jailbreak development, nothing related to piracy.
 
 The files written for this repository are under the MIT license (see
 `LICENSE`). The patches change libuv, Node.js and V8, which keep their
-own licenses.
+own licenses. mimalloc (MIT license, Microsoft) is not in this
+repository: `kit/get-mimalloc.sh` downloads it, and a program built
+with the kit carries it.

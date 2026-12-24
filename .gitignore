@@ -2,3 +2,4 @@ kit/lib/
 *.elf
 *.o
 __pycache__/
+kit/third_party/

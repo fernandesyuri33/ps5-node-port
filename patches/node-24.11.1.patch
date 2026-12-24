@@ -529,24 +529,49 @@ index 207f46b..450b128 100644
  #elif defined(V8_OS_LINUX) && !defined(V8_OS_ANDROID) && \
      (defined(V8_HOST_ARCH_ARM64) || defined(V8_HOST_ARCH_PPC64))
 diff --git a/deps/v8/src/base/platform/platform-posix.cc b/deps/v8/src/base/platform/platform-posix.cc
-index 5c93b3a..0b175ce 100644
+index 5c93b3a..0cfd060 100644
 --- a/deps/v8/src/base/platform/platform-posix.cc
 +++ b/deps/v8/src/base/platform/platform-posix.cc
-@@ -178,6 +178,13 @@ void* Allocate(void* hint, size_t size, OS::MemoryPermission access,
+@@ -173,11 +173,38 @@ int GetFlagsForMemoryPermission(OS::MemoryPermission access,
+   return flags;
+ }
+ 
++#if defined(__PROSPERO__)
++// PS5 port: with PS5_VM_TRACE set in the environment, every mapping of
++// 16 MiB or more and every refused change of permissions is written to
++// stderr. The console has no /proc to read this from afterwards.
++bool Ps5VmTrace() {
++  static const bool on = getenv("PS5_VM_TRACE") != nullptr;
++  return on;
++}
++#endif
++
+ void* Allocate(void* hint, size_t size, OS::MemoryPermission access,
+                PageType page_type) {
    int prot = GetProtectionFromMemoryPermission(access);
    int flags = GetFlagsForMemoryPermission(access, page_type);
    void* result = mmap(hint, size, prot, flags, kMmapFd, kMmapFdOffset);
 +#if defined(__PROSPERO__)
 +  // PS5 port: a hint the console cannot honour is an error there, not a
 +  // suggestion. Ask again without one.
++  int hinted_errno = result == MAP_FAILED ? errno : 0;
 +  if (result == MAP_FAILED && hint != nullptr) {
 +    result = mmap(nullptr, size, prot, flags, kMmapFd, kMmapFdOffset);
++  }
++  if (Ps5VmTrace() && size >= (size_t{16} << 20)) {
++    int e = errno;
++    fprintf(stderr, "ps5-vm: map %zu MiB prot %d hint %p (errno %d) -> %p",
++            size >> 20, prot, hint, hinted_errno,
++            result == MAP_FAILED ? nullptr : result);
++    if (result == MAP_FAILED) fprintf(stderr, " errno %d", e);
++    fprintf(stderr, "\n");
++    errno = e;
 +  }
 +#endif
    if (result == MAP_FAILED) return nullptr;
  
  #if V8_OS_LINUX && V8_ENABLE_PRIVATE_MAPPING_FORK_OPTIMIZATION
-@@ -351,7 +358,13 @@ void* OS::GetRandomMmapAddr() {
+@@ -351,7 +378,13 @@ void* OS::GetRandomMmapAddr() {
    raw_addr &= 0x007fffff0000ULL;
    raw_addr += 0x7e8000000000ULL;
  #else
@@ -561,6 +586,21 @@ index 5c93b3a..0b175ce 100644
    // Currently available CPUs have 48 bits of virtual addressing.  Truncate
    // the hint address to 46 bits to give the kernel a fighting chance of
    // fulfilling our placement request.
+@@ -511,6 +544,14 @@ bool OS::SetPermissions(void* address, size_t size, MemoryPermission access) {
+ 
+   int prot = GetProtectionFromMemoryPermission(access);
+   int ret = mprotect(address, size, prot);
++#if defined(__PROSPERO__)
++  if (ret != 0 && Ps5VmTrace()) {
++    int e = errno;
++    fprintf(stderr, "ps5-vm: protect %p %zu MiB (%zu bytes) prot %d errno %d\n",
++            address, size >> 20, size, prot, e);
++    errno = e;
++  }
++#endif
+ 
+   // Setting permissions can fail if the limit of VMAs is exceeded.
+   // Any failure that's not OOM likely indicates a bug in the caller (e.g.
 diff --git a/deps/v8/src/wasm/std-object-sizes.h b/deps/v8/src/wasm/std-object-sizes.h
 index c8dc85e..09d555d 100644
 --- a/deps/v8/src/wasm/std-object-sizes.h
@@ -577,7 +617,7 @@ index c8dc85e..09d555d 100644
      V8_COMPRESS_POINTERS && !defined(V8_GC_MOLE) && defined(_LIBCPP_VERSION)
  #define UPDATE_WHEN_CLASS_CHANGES(classname, size)                       \
 diff --git a/deps/v8/src/wasm/wasm-objects.cc b/deps/v8/src/wasm/wasm-objects.cc
-index 91ebf45..96e971f 100644
+index 91ebf45..3c8b6bd 100644
 --- a/deps/v8/src/wasm/wasm-objects.cc
 +++ b/deps/v8/src/wasm/wasm-objects.cc
 @@ -2,7 +2,11 @@
@@ -593,7 +633,30 @@ index 91ebf45..96e971f 100644
  #include <sys/mman.h>
  #include <sys/stat.h>
  // `sys/mman.h defines `MAP_TYPE`, but `MAP_TYPE` also gets defined within V8.
-@@ -1329,7 +1333,7 @@ DirectHandle<JSArrayBuffer> WasmMemoryObject::ToResizableBuffer(
+@@ -980,6 +984,22 @@ MaybeDirectHandle<WasmMemoryObject> WasmMemoryObject::New(
+     // and then grow with realloc.
+     heuristic_maximum = initial;
+   }
++#elif defined(__PROSPERO__)
++  // PS5: a process gets one window of about 6.8 GiB for everything it maps
++  // (probes/RESULTS.md, p26_vmlimit), and this build has no trap handler, so
++  // a memory reserves its whole maximum. A module of a few kilobytes that
++  // declares a 2 GiB maximum, or none, would take a third of that window.
++  // A shared memory cannot move, so it keeps the maximum its creator chose.
++  // Any other memory can grow by copy: reserve its initial size plus some
++  // room, as the 32-bit rule above does for a memory without a maximum.
++  int declared_maximum =
++      has_maximum ? std::min(engine_maximum, maximum) : engine_maximum;
++  constexpr int kRoomPages = 16 * 1024 * 1024 / wasm::kWasmPageSize;
++  int heuristic_maximum = declared_maximum;
++  if (shared != SharedFlag::kShared &&
++      declared_maximum - initial > kRoomPages) {
++    heuristic_maximum = initial + kRoomPages;
++  }
+ #else
+   int heuristic_maximum =
+       has_maximum ? std::min(engine_maximum, maximum) : engine_maximum;
+@@ -1329,7 +1349,7 @@ DirectHandle<JSArrayBuffer> WasmMemoryObject::ToResizableBuffer(
  
  MaybeDirectHandle<WasmMemoryMapDescriptor>
  WasmMemoryMapDescriptor::NewFromAnonymous(Isolate* isolate, size_t length) {
@@ -602,7 +665,7 @@ index 91ebf45..96e971f 100644
    CHECK(v8_flags.experimental_wasm_memory_control);
    DirectHandle<JSFunction> descriptor_ctor(
        isolate->native_context()->wasm_memory_map_descriptor_constructor(),
-@@ -1371,7 +1375,7 @@ WasmMemoryMapDescriptor::NewFromFileDescriptor(Isolate* isolate,
+@@ -1371,7 +1391,7 @@ WasmMemoryMapDescriptor::NewFromFileDescriptor(Isolate* isolate,
  
  size_t WasmMemoryMapDescriptor::MapDescriptor(
      DirectHandle<WasmMemoryObject> memory, size_t offset) {
@@ -611,7 +674,7 @@ index 91ebf45..96e971f 100644
    CHECK(v8_flags.experimental_wasm_memory_control);
    if (memory->array_buffer()->is_shared()) {
      // TODO(ahaas): Handle concurrent calls to `MapDescriptor`. To prevent
-@@ -1417,7 +1421,7 @@ size_t WasmMemoryMapDescriptor::MapDescriptor(
+@@ -1417,7 +1437,7 @@ size_t WasmMemoryMapDescriptor::MapDescriptor(
  }
  
  bool WasmMemoryMapDescriptor::UnmapDescriptor() {

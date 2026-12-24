@@ -7,32 +7,49 @@ check that the test runs in a worker thread), with vitest 4.1.0, vite
 
 ## Result
 
-2026-12-24, Node 24.11.1 of this port, stored on the console.
+2026-12-24, Node 24.11.1 of this port, stored on the console. All 51
+tests pass in every setting tried; the time is the one vitest reports.
 
-| Run | Console | PC, same settings |
-|-----|---------|-------------------|
-| One test thread, reused for every file (`--maxWorkers=1 --no-isolate`) | 9 files, 51 tests pass; vitest reports 2.45 s (transform 1.66 s, import 1.82 s, tests 172 ms); 11.7 s for the whole command, of which about 6.3 s pass before Node starts | 51 pass; vitest reports 0.9 s |
-| Two test threads, a fresh one per file (`--maxWorkers=2`) | fails twice: `Fatal process out of memory: Failed to reserve virtual memory for CodeRange` while two worker threads start; Node ends itself with exit code 137, no test file finishes | 51 pass |
+| Test threads | One thread reused for every file (`--no-isolate`) | A fresh thread per file |
+|--------------|---------------------------------------------------|-------------------------|
+| 1 | 1.28 s | 3.99 s |
+| 2 | 1.38 s | 2.81 s |
+| 4 | 1.67 s | 2.71 s, and 2.64 s in a second run |
 
-So vitest runs a TypeScript package on the console, one test thread at a
-time. More than one test thread does not start yet, and why is not
-known:
+On the PC, one reused thread: 0.9 s. The whole command takes about
+6.3 s more on the console, which pass before Node starts.
 
-- the passing run had four worker threads alive (three of the bundler's,
-  one for tests); the same two thread run on the PC has at most eight
-  alive at once;
-- without the bundler, sixteen worker threads start in the same Node
-  (see `../node/README.md`), and each reserves 128 MiB;
-- the bundler's WebAssembly build asks for one shared memory of 1 GiB
-  with room to grow to 4 GiB. With the ceiling lowered to 1 GiB the two
-  thread run fails the same way. In this build a WebAssembly memory
-  reserves its ceiling and no guard pages (the trap handler is off; on
-  the PC the same memory reserves 8 GiB).
+The two runs with four fresh threads had 11 and 13 worker threads
+alive at once (five or six of the bundler's, the rest for tests), 4408
+and 4271 MiB mapped at the peak, and no mapping refused.
 
-Those sizes add up to far less than the eleven 512 MiB reservations that
-were measured to fit, so the limit is not simply a total of reserved
-address space. Measuring what the console counts needs a probe of its
-own; it has not been run.
+Reused threads are the quick way on the console: a fresh thread per
+file pays for starting a thread and loading vitest in it nine times,
+and four threads take a third less time than one, not three quarters.
+
+### How it got there
+
+The first build ran one reused thread in 2.45 s and could not start two:
+`Fatal process out of memory: Failed to reserve virtual memory for
+CodeRange`, Node ending itself with exit code 137. Four things were in
+the way, none of them in vitest (measures in ps5-worker's
+`probes/RESULTS.md`):
+
+1. A process on the console has about 6.8 GiB for everything it maps,
+   reserved or used, and in this build a WebAssembly memory reserved its
+   whole maximum. The patch makes a memory that is not shared reserve
+   what it starts with.
+2. The SDK's way of making memory executable is not safe with threads.
+   The kit puts a lock around it and repeats a request refused by
+   mistake.
+3. The console's `malloc` collapses when a second thread uses it. The
+   kit links mimalloc instead.
+4. V8 asked for every small heap page at a random address, and the
+   console charges a mapping that stands alone far more than its size.
+   The kit drops those address wishes.
+
+With the four, the run with one reused thread went from 2.45 s to
+1.28 s.
 
 Also measured on the console: loading the bundler's WebAssembly build
 alone takes 0.3 s, and transforming a small TypeScript file with it
@@ -76,8 +93,11 @@ W=/data/ps5-node/work/vitest-demo
     --ps5-env=TOKIO_WORKER_THREADS=1 --ps5-env=RAYON_NUM_THREADS=1 \
     --ps5-env=NO_COLOR=1 \
     --require $W/count-workers.cjs \
-    $W/node_modules/vitest/vitest.mjs run --maxWorkers=1 --no-isolate
+    $W/node_modules/vitest/vitest.mjs run --maxWorkers=4 --no-isolate
 ```
+
+Add `--ps5-env=PS5_VM_TRACE=1` to see, at the end, how much the run
+mapped and whether anything was refused.
 
 `count-workers.cjs` is a preload that prints, at exit, how many worker
 threads the main thread started and how many were alive at once, by
@@ -86,9 +106,10 @@ script. The three thread settings keep the bundler's own pool small
 
 ## Not measured
 
-- More than one test thread (see above).
+- More than four test threads. An ELF job runs on five CPUs.
 - A package with dependencies of its own, a workspace, or a test count
   anywhere near a real project's.
-- Whether the lower memory ceiling is needed for the one thread run: the
-  passing run had it, and no run was made without it.
+- Whether the lower memory ceiling (`PS5_WASM_MAX_PAGES`) is still
+  needed: every passing run had it. The bundler's memory is shared, so
+  without it 4 GiB of the 6.8 GiB would be reserved at once.
 - Coverage, the browser mode, the UI, watch mode.

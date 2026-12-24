@@ -127,9 +127,9 @@ its `error` event says `EAGAIN`; started together, V8 aborts with
 "Fatal process out of memory: Failed to reserve virtual memory for
 CodeRange" and the job ends with code 137. The process had about
 200 MiB resident at that point, and the console had 8 GiB free. So what
-runs out is what a process may reserve, not memory in use. Where
-exactly the limit is has not been measured (a probe that reserves until
-refused is waiting for the owner's go-ahead).
+runs out is what a process may reserve, not memory in use. Measured
+since (probe 26 in ps5-worker): a process has about 6.8 GiB for
+everything it maps, reserved or used.
 
 The patch makes 128 MiB the default for workers on the console
 (`node_worker.cc`); `resourceLimits.codeRangeSizeMb` still overrides
@@ -140,6 +140,37 @@ Seen once and not again in three more runs: the job started a few
 seconds after a job that had died with 11 workers alive aborted with
 "Check failed: 12 == errno" in V8 (a failed memory call that did not
 answer `ENOMEM`).
+
+## Threads and memory: four scripts
+
+Each of these looks for a limit, so each was run once at a time on the
+console, with the console checked before and after. Run them with
+`--ps5-env=PS5_VM_TRACE=1` to get the kit's figures at the end (how
+much was mapped, how many mappings the console refused).
+
+| Script | What it does | Console, 2026-12-24 |
+| --- | --- | --- |
+| `wasm-memory.js` | Creates and keeps twelve WebAssembly memories that each declare a 4 GiB maximum, grows one to 100 MiB, then adds three shared memories of 1 GiB and eight worker threads | passes; 5860 MiB mapped at the peak, nothing refused |
+| `thread-scaling.js` | The same work (arithmetic, small objects, buffers, compiling, reading a file) in 1, 2 and 4 worker threads at once | 0.9 s, 1.1 to 1.3 s and 1.9 to 2.6 s in three runs; with the console's allocator it was 10.4 s, 35.2 s and 85.9 s |
+| `memory-fill.js [MiB]` | Writes and keeps buffers of 64 MiB, then reads them back | 1, 2 and 3 GiB kept intact; 0.9 s, 12.3 s and 26.5 s |
+| `heap-fill.js [MiB]` | Fills the JavaScript heap with small objects (`--max-old-space-size=4096`) | 1 GiB kept intact in 1.7 s; with V8's address wishes passed on it died near 700 MiB |
+
+What they showed, in the order it was found (the measures are in
+ps5-worker's `probes/RESULTS.md`):
+
+- A WebAssembly memory reserved its whole maximum, and a process has
+  about 6.8 GiB to map in all. The patch makes a memory that is not
+  shared reserve its initial size plus 16 MiB (`wasm-objects.cc`).
+- Worker threads starting together got `EPERM` when V8 made their code
+  executable: the SDK's path for that is not safe with threads. The kit
+  locks it and repeats a refused request.
+- The buffers column of `thread-scaling.js` took 8 s with one thread
+  and 58 s with four: the console's `malloc`. The kit links mimalloc.
+- V8's heap pages, each mapped at a random address, ran the process out
+  of what it may map at 2 to 3 GiB. The kit drops address wishes.
+- Still open: writing past the first gigabyte of buffers is slow (about
+  11 s for the second, 15 s for the third), and in `thread-scaling.js`
+  four threads get through 1.4 to 1.9 times what one does, not four.
 
 ## Files: reading is quick, creating is slow
 
@@ -196,8 +227,9 @@ TypeScript 7 does not: its npm package starts a native program per
 platform (`@typescript/typescript-freebsd-x64` is asked for and does not
 exist), and the console starts no other program anyway.
 
-vitest has run a small package's tests, one test thread at a time; see
-`../vitest/README.md`. No project of real size has run yet.
+vitest has run a small package's tests in one, two and four test
+threads; see `../vitest/README.md`. No project of real size has run
+yet.
 
 ## Starting a process
 
