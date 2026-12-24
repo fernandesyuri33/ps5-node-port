@@ -19,8 +19,9 @@ included. Lines that start with `--ps5-` are for the launcher:
 | `--ps5-rlimit` | let Node raise its open-file limit |
 
 Without the last two, Node starts with `kNoDefaultSignalHandling` and
-`kNoAdjustResourceLimits`. Neither opt-in line has been run on the
-console yet.
+`kNoAdjustResourceLimits`. Both opt-in lines were run once and Node
+starts the same way with them; the open-file limit is already at its
+maximum on the console (13,952), so nothing is raised.
 
 One file for the whole console means one Node job at a time. Passing
 arguments per job is open.
@@ -50,6 +51,24 @@ Three timings against the same script under Node 24.11.1 on a desktop PC
 | sort of 1,000,000 numbers | 110 ms | 80 ms |
 | JSON round trip, 5.7 MiB | 229 ms | 92 ms |
 
-Not run, on purpose: anything that starts a process (`child_process`),
-sends a signal, or Node's default start-up with signal handlers and the
-raised open-file limit.
+## Starting a process
+
+`spawn-once.js` calls `child_process.spawn` once, on an ELF built for
+the console. Run once:
+
+```
+[9 ms] calling spawn
+[25 ms] spawn returned, child pid undefined
+[27 ms] event error: ENOENT spawn /data/ps5-worker/job_exit7.elf errno -2
+[32 ms] event close: code -2, signal null
+[2139 ms] after: file ok, worker 42, rss 77 MiB
+```
+
+`fork` works from Node; the kernel refuses to run the program (`execve`
+of a payload ELF answers "Exec format error", and `execvp` then likely
+tries a shell that does not exist, hence `ENOENT`; that last part is
+not checked). Node keeps working afterwards. So stock `child_process`
+starts nothing on the console, and parallel work inside Node means
+worker threads.
+
+Not run, on purpose: sending signals.

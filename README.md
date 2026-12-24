@@ -156,8 +156,9 @@ Things learned on the way, so nobody has to learn them twice:
 
 - Crypto, HTTPS and `Intl` on the console: the build with OpenSSL and
   ICU has not run there yet.
-- How a Node.js on the console starts other programs, given that
-  `execve` is refused. `child_process` has not been tried.
+- How a Node.js on the console starts other programs. `execve` is
+  refused, so stock `child_process` fails (tried once, see
+  `tests/node/README.md`); `fork` and worker threads work.
 - Arguments and environment per job, instead of one file on the console.
 - A `node_modules` laid out with symbolic links (pnpm) cannot be copied
   to `/data` as it is.
