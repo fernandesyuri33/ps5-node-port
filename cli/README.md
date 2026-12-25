@@ -1,6 +1,6 @@
-# ps5-vitest
+# ps5-vitest and ps5-tsc
 
-One command that runs a TypeScript project's [vitest](https://vitest.dev) tests on a PlayStation 5 instead of on your PC.
+`ps5-vitest` is one command that runs a TypeScript project's [vitest](https://vitest.dev) tests on a PlayStation 5 instead of on your PC.
 
 ```
 $ ps5-vitest
@@ -20,6 +20,8 @@ $ ps5-vitest
 
 It sends the console only the files that changed since the last run, starts vitest there with the Node port of this repository, shows the output as it comes, with your PC's paths in it, and brings vitest's JSON results back. The exit code says what happened, so a script or a coding agent can use it in place of `vitest run`.
 
+`ps5-tsc` does the same for type checking (`tsc --noEmit`); see [Type Checking](#type-checking-ps5-tsc).
+
 ## What You Need
 
 - A PlayStation 5 that already runs unsigned code, with the [ps5-worker](https://github.com/fernandesyuri33/ps5-worker) daemon (0.8.0 or later) running on it.
@@ -27,7 +29,9 @@ It sends the console only the files that changed since the last run, starts vite
 - On the PC: Linux or macOS, Node 20 or later, `npm`, `python3`, and a checkout of ps5-worker. The variable `PS5_WORKER` names that checkout; its client finds the console's address in `PS5_HOST` or in the checkout's `.env`.
 - A project that uses vitest with vite 8 or later. Older vite bundles with native programs (esbuild, rollup) that the console cannot load; vite 8 uses rolldown, which has a WebAssembly build.
 
-The tool has no npm dependencies of its own.
+- For `ps5-tsc`, and optionally for faster test runs: ps5-worker's application open on the console (see [The Application](#the-application)).
+
+The tools have no npm dependencies of their own.
 
 ## Start
 
@@ -72,7 +76,7 @@ npm install --save-dev /path/to/ps5-node-port
 | Option | Meaning |
 | --- | --- |
 | `-c, --config <file>` | The configuration to use. Default: the nearest `ps5-vitest.config.json` going up from the current directory |
-| `--threads <n>` | Test threads on the console. Default: `threads` of the configuration, or 4 |
+| `--threads <n>` | Test threads on the console. Default: `threads` of the configuration, or 4; in the application `console.appThreads`, or 8 |
 | `--timeout <seconds>` | Limit for the test run. Default: `timeoutSeconds`, or 900 |
 | `--summary` | Print only the result and what failed, in a few lines; the whole output goes to a file (see below) |
 | `--json <file>` | Where to write vitest's JSON results, with the PC's paths. Default: a file in the cache directory, named at the end of the run |
@@ -83,7 +87,7 @@ npm install --save-dev /path/to/ps5-node-port
 | `--if-fast` | Measure the console's memory first (under a second) and give up with exit code 3 when it is in its slow state (see Limits). For runs too long to be worth it there |
 | `--verbose` | With `--dry-run`: name the files |
 
-Anything else goes to vitest as it is: `ps5-vitest src/orders`, `ps5-vitest -t "rounds half up"`, `ps5-vitest --testTimeout=20000 --bail=1`. A path of the PC in an argument is turned into the path on the console.
+The command, when given, comes first, before the options. Anything else goes to vitest as it is: `ps5-vitest src/orders`, `ps5-vitest -t "rounds half up"`, `ps5-vitest --testTimeout=20000 --bail=1`. A path of the PC in an argument is turned into the path on the console.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -136,7 +140,7 @@ It is made from vitest's JSON results by fixed rules: each failed test with its 
 | `dependencies.add` | Packages to send that the scan does not find |
 | `dependencies.skip` | Packages not to send |
 | `dependencies.keepTypes` | `true` also sends type declarations, source maps and READMEs of the packages. Default: left out |
-| `threads` | Test threads on the console. Default: 4. More than 5 did not help in what was measured |
+| `threads` | Test threads on the console, for runs through the daemon. Default: 4. More than 5 did not help in what was measured |
 | `timeoutSeconds` | Limit for the test run. Default: 900 |
 | `stallSeconds` | How long a run may go on without any progress before it is ended and started again, once (see How It Works). Default: 60. `0` turns this off |
 | `env` | Environment variables for the run on the console |
@@ -146,6 +150,7 @@ It is made from vitest's JSON results by fixed rules: each failed test with its 
 | `pc.threads` | Test workers on the PC. Default: 2 |
 | `fastMemoryNs` | The limit `--if-fast` uses, in nanoseconds per memory read. Default: 400 (measured: about 160 fast, 580 slow) |
 | `console.node`, `console.workDir` | Where the Node binary and the work directories are on the console. Defaults: `/data/ps5-node/node`, `/data/ps5-node/work` |
+| `console.appThreads` | Test threads when the run goes to the application. Default: 8 |
 
 ### Two Ways To Give vitest Its Config
 
@@ -190,6 +195,59 @@ A large suite has a few files the console cannot run: one starts a program, one 
 - **`command`** is for a project that starts vitest through something else, for instance to load a `.env`: `["node", "--env-file=.env", "node_modules/vitest/vitest.mjs"]`.
 
 The exit code is 0 only when every file passed, on one side or the other. The JSON results hold both.
+
+## The Application
+
+A payload started by the daemon gets part of the console: about 1.3 GB of real memory while an application is open, and a memory speed that depends on whether one is. ps5-worker also has an application of its own, "PS5 Worker", which runs the same Node with an application's share of the console. Its source, and how to build and install it, are in [`app/`](https://github.com/fernandesyuri33/ps5-worker/tree/main/app) of that repository.
+
+`ps5-vitest` looks for it at the start of a run and uses it when it is open, with `console.appThreads` test threads; the output says so. Otherwise the run goes through the daemon as before. Files are always sent through the daemon.
+
+- The application has to be opened with the controller. It can stay behind the home screen: the measured times are within 7% of the ones taken before that.
+- It runs one job, then starts itself again, in about 2 seconds. The tools wait for that.
+- It answers on port 9079 of the console, without a password, like the daemon: only for a network you trust.
+- `PS5_APP=0` keeps a run out of it. `PS5_APP_PORT` names another port.
+
+## Type Checking: `ps5-tsc`
+
+```
+export PS5_WORKER=~/src/ps5-worker
+cd ~/src/my-project
+node ~/src/ps5-node-port/cli/bin/ps5-tsc.mjs -p tsconfig.json
+node ~/src/ps5-node-port/cli/bin/ps5-tsc.mjs -p apps/app/tsconfig.json -p libs/lib-a/tsconfig.json
+node ~/src/ps5-node-port/cli/bin/ps5-tsc.mjs -c types.json
+```
+
+Each project gets what `tsc --noEmit -p <tsconfig>` does, with the project's own TypeScript, and the messages are the same. Several projects run at once. It needs the application open: one check of a large project takes more memory than a payload has.
+
+A list for `-c`, which can live outside the project:
+
+```json
+{ "root": "../my-project", "projects": ["apps/app/tsconfig.json", "libs/lib-a/tsconfig.json"] }
+```
+
+`args` (more `tsc` options for every project) and `threads` are optional in it.
+
+| Option | Meaning |
+| --- | --- |
+| `-p, --project <path>` | A `tsconfig` file, or a folder with a `tsconfig.json`. Can be repeated |
+| `-c, --config <file>` | A list of projects, as above |
+| `--threads <n>` | Projects checked at the same time. Default: 6 |
+| `--timeout <seconds>` | Limit for the whole run. Default: 600 |
+| `--wait <seconds>` | How long to wait for another run of either tool on this PC. Default: 1800 |
+| `--local` | Run on this PC, with the same files |
+| `-- <options>` | More `tsc` options |
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | No errors |
+| 1 | Type errors |
+| 2 | Wrong usage |
+| 3 | The console is unavailable: off, paused, or the application is not open |
+| 4 | The run itself failed or hit its time limit |
+
+The whole repository around the projects goes along (the outermost folder with a `.git` or a `pnpm-workspace.yaml`): its TypeScript and JavaScript files, tracked or new, its `package.json` and `tsconfig` files, the other JSON files that a source imports, and the type declarations of the packages they use. They travel as two archives, one for the project and one for the packages, and an archive that did not change is not sent again. The longest checks of the last run start first. `ps5-vitest pause` stops it too, and the two tools never use the console at the same time.
+
+**Limits:** no `tsc -b` and nothing is written, so a project that reads the built output of another does not find it: files in folders that git ignores and that hold builds and caches (`dist`, `coverage`, `.nx`, `.cache`, `tmp`) do not go along; the project has to be in a git repository; TypeScript 7 is a native program and is refused.
 
 ## How It Works
 
@@ -246,6 +304,17 @@ The 10 files on the PC took 21 s, while the console was still running. Seven of 
 Also checked: exit code 3 when the daemon does not answer and when `PS5_WORKER` is not set (0.3 s to say so); a second run started while the first was on the console waited for it and then ran.
 
 The watch for runs that stop was tried on the console with a test that blocks its thread for good on the first try: ended after 25 s without progress (the test was allowed 25 s, `stallSeconds` was 12), started again, finished in 3.0 s, 36 s for the whole command. The longest time without progress in a normal run of 303 test files was 3.2 s.
+
+**In the application** (same day, behind the home screen, CPU at 58 to 60 °C; the suite had grown to 1,014 files by then). Each figure is one run.
+
+| Run | Result | Whole command | Processor time on the PC |
+| --- | --- | --- | --- |
+| The suite with `pc`: 1,003 files on the console with 8 threads, 11 on the PC | 918 files pass, 96 skip themselves, 9,470 tests | 120 s | 57 s |
+| `ps5-tsc`, 12 projects of the same monorepo, 20.9 MB sent | no errors | 60 s | not measured |
+| `ps5-tsc`, the same again, nothing sent | no errors | 53 s | 2.5 s |
+| `ps5-tsc --local`, the same, 6 at a time | no errors | 50 s | 266 s |
+
+In a small project with two planted errors `ps5-tsc` printed exactly what `tsc` prints, on the console and with `--local`. Not measured: hours of use in a row, and what happens to a run when a game is opened in the middle of it.
 
 Not measured: the console's slow state through this tool (by hand, the same kind of suite took five to eight times the PC's time), a project with `jsdom`, more than one console.
 

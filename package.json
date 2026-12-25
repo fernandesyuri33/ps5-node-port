@@ -5,7 +5,8 @@
   "license": "MIT",
   "private": true,
   "bin": {
-    "ps5-vitest": "cli/bin/ps5-vitest.mjs"
+    "ps5-vitest": "cli/bin/ps5-vitest.mjs",
+    "ps5-tsc": "cli/bin/ps5-tsc.mjs"
   },
   "files": [
     "cli/bin",

@@ -623,6 +623,24 @@ index 5c93b3a..0cfd060 100644
  
    // Setting permissions can fail if the limit of VMAs is exceeded.
    // Any failure that's not OOM likely indicates a bug in the caller (e.g.
+diff --git a/deps/v8/src/execution/isolate.cc b/deps/v8/src/execution/isolate.cc
+index 960132f..2056ed1 100644
+--- a/deps/v8/src/execution/isolate.cc
++++ b/deps/v8/src/execution/isolate.cc
+@@ -193,6 +193,13 @@ namespace internal {
+ #define TRACE_ISOLATE(tag)
+ #endif
+ 
++#ifdef PS5_TITLE
++// In a PS5 title the program's text can be executed but not read, and the
++// builtins read constants placed among their instructions. The app copies
++// them to memory that allows both, and gives the copy's address here.
++extern "C" const uint8_t* ps5_v8_embedded_code();
++#define v8_Default_embedded_blob_code_ ps5_v8_embedded_code()
++#endif
+ const uint8_t* DefaultEmbeddedBlobCode() {
+   return v8_Default_embedded_blob_code_;
+ }
 diff --git a/deps/v8/src/wasm/std-object-sizes.h b/deps/v8/src/wasm/std-object-sizes.h
 index c8dc85e..09d555d 100644
 --- a/deps/v8/src/wasm/std-object-sizes.h

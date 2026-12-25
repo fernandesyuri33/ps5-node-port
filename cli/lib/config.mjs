@@ -13,7 +13,7 @@ const KNOWN = {
   vitest: ['config', 'root', 'aliasesFrom', 'aliases', 'test', 'args'],
   dependencies: ['add', 'skip', 'keepTypes'],
   pc: ['files', 'retryFailed', 'command', 'threads'],
-  console: ['node', 'workDir'],
+  console: ['node', 'workDir', 'appThreads'],
 };
 
 function checkKeys(object, known, where) {
@@ -105,6 +105,7 @@ export function loadConfig(file) {
     fastMemoryNs: raw.fastMemoryNs > 0 ? raw.fastMemoryNs : 400,
     console: {
       node: raw.console?.node ?? '/data/ps5-node/node',
+      appThreads: Number.isInteger(raw.console?.appThreads) && raw.console.appThreads > 0 ? raw.console.appThreads : 8,
       workDir: (raw.console?.workDir ?? '/data/ps5-node/work').replace(/\/$/, ''),
     },
   };

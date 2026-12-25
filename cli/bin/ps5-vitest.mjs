@@ -23,7 +23,8 @@ Usage
 
 Options
   -c, --config <file>   the project's ${CONFIG_NAME} (default: nearest one going up)
-  --threads <n>         test threads on the console (default: "threads" of the config, or 4)
+  --threads <n>         test threads on the console (default: "threads" of the config, or 4;
+                        "console.appThreads", or 8, in ps5-worker's application)
   --timeout <seconds>   limit for the test run (default: "timeoutSeconds", or 900)
   --summary             print only the result and what failed, a few lines; the
                         whole output goes to a file, named at the end
@@ -45,6 +46,7 @@ has the same name as an option above.
 Environment
   PS5_WORKER   a checkout of ps5-worker; its client reaches the console
   PS5_HOST     the console's address, when not in PS5_WORKER's .env
+  PS5_APP      0: do not use ps5-worker's application even when it is open
 
 Exit code
   0 all tests passed     1 tests failed     2 wrong usage or configuration
@@ -75,6 +77,10 @@ export function parseArgs(argv) {
     } else if (FLAG[arg]) {
       options[FLAG[arg]] = true;
     } else {
+      // "-c file run" would quietly run only the test files named like "run".
+      if (options.vitestArgs.length === 0 && COMMANDS.includes(arg)) {
+        throw new UserError(`the command "${arg}" goes first, before the options; to filter test files by that word, put it after "--"`);
+      }
       options.vitestArgs.push(arg);
     }
   }
@@ -144,9 +150,11 @@ async function doctor(options) {
     try {
       const status = await transport.status();
       check(true, `the console answers (daemon ${status.version ?? '?'}, ${status.jobs_active ?? '?'} job(s) running)`);
+      const inApp = await transport.findApp();
+      process.stdout.write(`note  ps5-worker's application is ${inApp ? 'open: tests run in it' : 'not open, or busy: tests run through the daemon'}\n`);
       let output = '';
       const result = await transport.node(['-p', 'process.version'], { timeoutSeconds: 30, onOutput: (chunk) => (output += chunk) });
-      check(result.code === 0 && /^v\d+/.test(output.trim()), `Node on the console at ${transport.nodePath}: ${transport.mask(output).trim() || result.note || 'no answer'}`);
+      check(result.code === 0 && /^v\d+/.test(output.trim()), `Node on the console ${inApp ? 'in the application' : `at ${transport.nodePath}`}: ${transport.mask(output).trim() || result.note || 'no answer'}`);
     } catch (error) {
       check(false, error.message);
     }

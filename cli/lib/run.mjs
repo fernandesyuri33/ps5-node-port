@@ -273,7 +273,11 @@ export async function run(config, options) {
     release = await acquireLock(path.join(path.dirname(cacheDir), 'console.lock'), { waitSeconds: options.waitSeconds ?? 1800, log });
   }
   try {
-    if (options.ifFast && !options.dryRun && !options.local) await requireFast(transport, config.fastMemoryNs, log);
+    // Asked under the lock: with a job of this PC running it answers nobody.
+    const inApp = !options.dryRun && (await transport.findApp());
+    if (inApp) log("ps5-worker's application is open on the console; the tests run in it");
+    // An open application is what makes the console fast.
+    if (options.ifFast && !options.dryRun && !options.local && !inApp) await requireFast(transport, config.fastMemoryNs, log);
     let synced = null;
     if (!options.noSync) {
       synced = await sync({
@@ -316,7 +320,7 @@ export async function run(config, options) {
       `--execArgv=${quiet}`,
     ];
     if (!has(userArgs, '--pool')) args.push('--pool=threads');
-    if (!has(userArgs, '--maxWorkers')) args.push(`--maxWorkers=${options.threads ?? config.threads}`);
+    if (!has(userArgs, '--maxWorkers')) args.push(`--maxWorkers=${options.threads ?? (inApp ? config.console.appThreads : config.threads)}`);
     if (!has(userArgs, '--reporter')) args.push('--reporter=default');
     args.push(`--reporter=${state('progress-reporter.mjs')}`, '--reporter=json', `--outputFile.json=${state('results.json')}`);
     for (const rel of planned.pc.matched) args.push(`--exclude=${escapeGlob(path.posix.relative(planned.vitestRoot, rel))}`);
@@ -370,7 +374,9 @@ export async function run(config, options) {
     };
     let result = await once();
     if (result.stalled) {
-      if (!(await jobEnded(transport, status?.jobs_active ?? 0))) {
+      // The application ends the job when the client goes away, and the
+      // next connection waits for it to come back.
+      if (!inApp && !(await jobEnded(transport, status?.jobs_active ?? 0))) {
         log(`${where} still has the job that was ended; not trying again`);
         return { exitCode: 4, results: null };
       }

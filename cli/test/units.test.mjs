@@ -242,6 +242,10 @@ test('command line: own options are taken, the rest goes to vitest', () => {
   assert.deepEqual(b.vitestArgs, ['--config', 'kept']);
   assert.throws(() => parseArgs(['--threads', 'many']), UserError);
   assert.throws(() => parseArgs(['--timeout']), UserError);
+  // A command after the options would be taken for a file filter.
+  assert.throws(() => parseArgs(['-c', 'x.json', 'run', '--summary']), /goes first/);
+  assert.deepEqual(parseArgs(['-c', 'x.json', '--', 'run']).vitestArgs, ['run']);
+  assert.deepEqual(parseArgs(['-t', 'run']).vitestArgs, ['-t', 'run']);
 });
 
 test('lock: one holder at a time, and a dead holder is replaced', async () => {

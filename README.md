@@ -16,7 +16,7 @@ application of a real workspace (909 test files, 9,400 tests; 894 files
 pass, 897 on a PC) in about twice the PC's time when the console is in
 its faster state (2026-12-25). One command, `ps5-vitest` (`cli/`), sends
 a project's changed files, runs its tests there and brings the results
-back. It is not a usable Node yet: it cannot
+back, and `ps5-tsc` does the same for type checking. It is not a usable Node yet: it cannot
 start other programs, and it does not read `TMPDIR` or `NODE_OPTIONS`
 (see the open questions).
 
@@ -31,7 +31,7 @@ phase 7 of `ROADMAP.md` there).
 | --- | --- |
 | `kit/` | A compiler wrapper for the SDK (`bin/ps5-cc`, `bin/ps5-c++`) and what it links into every program: a replacement for the SDK's system call stubs, a lock around memory mapping, an allocator that works with threads (mimalloc, downloaded by a script), a stand-in `<malloc.h>`; and `configure-node.sh`. See `kit/README.md` |
 | `patches/libuv-1.51.0.patch` | Changes to libuv 1.51.0 (tag `v1.51.0`). Among them: `uv_spawn` answers `ENOSYS` without creating a child, because the console runs no other program |
-| `patches/node-24.11.1.patch` | Changes to the Node.js 24.11.1 source tree: the same libuv changes, two gyp files, five V8 files (page size, address hints, how much a WebAssembly memory reserves), a `main` that reads its arguments from a file, and a smaller code range for worker threads |
+| `patches/node-24.11.1.patch` | Changes to the Node.js 24.11.1 source tree: the same libuv changes, two gyp files, six V8 files (page size, address hints, how much a WebAssembly memory reserves, and, only with `PS5_TITLE` defined, where a homebrew application keeps the built-in routines), a `main` that reads its arguments from a file, and a smaller code range for worker threads |
 | `tests/libuv/` | How libuv's own tests were run on the console, the list that was run, and the verdict per test |
 | `samples/v8-hello/` | The first V8 program that ran on the console, how to build it, and its output |
 | `tests/kit/` | Tests of the kit: one script for a PC, two small programs for the console |
@@ -39,7 +39,7 @@ phase 7 of `ROADMAP.md` there).
 | `tests/vitest/` | A small TypeScript package with 51 vitest tests, the script that prepares its `node_modules` for the console, and what happened when it ran there |
 | `tests/workspace/` | Two libraries of a real workspace under vitest (341 tests): the timings against a PC, what had to change around them, and two preloads that show why a run stops printing |
 | `tests/app/` | A whole application of the same workspace under vitest (909 test files): the timings against a PC, what fails only on the console and why, an example config, and the preload it needed (now `cli/console/tmpdir-preload.cjs`) |
-| `cli/` | `ps5-vitest`: one command that sends the console the files of a TypeScript project that changed, runs its vitest tests there and brings the results back. For any project with vitest and vite 8 or later. See `cli/README.md` |
+| `cli/` | `ps5-vitest`: one command that sends the console the files of a TypeScript project that changed, runs its vitest tests there and brings the results back. For any project with vitest and vite 8 or later. `ps5-tsc` checks types there. See `cli/README.md` |
 | `tools/` | `unpack.js` unpacks a `.tar` or `.tar.gz` with Node alone, which is how a whole directory gets to the console; `tree-hash.js` says whether it arrived whole |
 
 ## What was measured on the console
@@ -218,8 +218,10 @@ Things learned on the way, so nobody has to learn them twice:
   whole application of it have run: 909 test files in about 3 min 48 s
   with an application open on the console, against 1 min 52 s on the
   PC; 894 files pass there and 897 on the PC (`tests/app/README.md`).
-  Tests that need a database or a browser-like environment, and type
-  checking, have not been tried. `ps5-vitest` (`cli/README.md`) now
+  Tests that need a database or a browser-like environment have not been
+  tried. Run by ps5-worker's own application instead of a payload, the
+  suite takes 2 minutes, and `ps5-tsc` checks the types of 12 projects of
+  the workspace in under a minute. `ps5-vitest` (`cli/README.md`) now
   does the sending and the running in one command: the same application
   gave the same pass counts through it, and a run of one folder with
   nothing changed took 3.0 s.

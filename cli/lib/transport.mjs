@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { App } from './app.mjs';
+import { cacheDirFor } from './config.mjs';
 import { replaceAll, UserError } from './util.mjs';
 
 const UNAVAILABLE = 3;
@@ -94,6 +96,21 @@ export class ConsoleTransport {
     this.address = process.env.PS5_HOST || readEnvFile(path.join(worker, '.env')).PS5_HOST || '';
   }
 
+  /**
+   * Looks for ps5-worker's application on the console and, when it is
+   * open, sends the Node runs there from now on. PS5_APP=0 leaves it out.
+   */
+  async findApp() {
+    if (process.env.PS5_APP === '0') return false;
+    const app = new App({
+      host: this.address,
+      port: Number(process.env.PS5_APP_PORT) || undefined,
+      stamp: path.join(path.dirname(cacheDirFor('x')), 'app-job-ended'),
+    });
+    this.app = (await app.open()) ? app : null;
+    return this.app !== null;
+  }
+
   /** Text safe to print: the console's address replaced. */
   mask(text) {
     return replaceAll(String(text), this.address, '<console>');
@@ -149,9 +166,10 @@ export class ConsoleTransport {
     if (cwd) all.push(`--ps5-cwd=${cwd}`);
     for (const [name, value] of Object.entries(env)) all.push(`--ps5-env=${name}=${value}`);
     all.push(...args);
+    for (const a of all) if (a.includes('\n')) throw new UserError('an argument cannot contain a line break');
+    if (this.app) return this.app.run(all, { timeoutSeconds, onOutput, onStart });
     // Arguments go in a file: there can be many, and none can hold a line break.
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ps5-vitest-')), 'args');
-    for (const a of all) if (a.includes('\n')) throw new UserError('an argument cannot contain a line break');
     fs.writeFileSync(file, all.map((a) => a + '\n').join(''));
     try {
       const result = await this.client_(
@@ -186,6 +204,10 @@ export class LocalTransport {
 
   mask(text) {
     return String(text);
+  }
+
+  async findApp() {
+    return false;
   }
 
   async status() {
