@@ -14,8 +14,10 @@ import { packageName, scanImports } from '../lib/imports.mjs';
 import { acquireLock } from '../lib/lock.mjs';
 import { describePause, pause, readPause, resume } from '../lib/pause.mjs';
 import { countResults, escapeGlob, matchFiles, mergeResults, passesFilters, splitArgs, startOnPc } from '../lib/pc.mjs';
-import { requireFast } from '../lib/run.mjs';
+import { requireFast, watchedNode } from '../lib/run.mjs';
 import { writeTarGz } from '../lib/tar.mjs';
+import { LocalTransport } from '../lib/transport.mjs';
+import { Watch } from '../lib/watch.mjs';
 import { globToRegExp, matcher, parseJsonc, UserError } from '../lib/util.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -398,4 +400,97 @@ test('the preload gives a home directory where there is none, and leaves a real 
   const made = path.join(dir, 'tmp-home');
   assert.deepEqual(show([broken, preload], {}), [made, made, path.join(dir, 'tmp'), true]);
   assert.deepEqual(show([preload], { HOME: dir }), [dir, dir, path.join(dir, 'tmp'), true]);
+});
+
+const beatLine = (values) => `\x1e${JSON.stringify({ s: 0, steps: 0, ticks: 0, phase: 1, longest: 0, cpuMs: 0, running: [], waiting: [], ...values })}\x1e\n`;
+
+test('the watch takes its lines out of the output, wherever they land', () => {
+  let text = '';
+  const watch = new Watch({ stallSeconds: 60, write: (t) => (text += t) });
+  const all = ` ✓ one.te${beatLine({ steps: 1 })}st.ts\n${beatLine({ steps: 2 })} ✓ two.test.ts\n`;
+  for (const char of all) watch.push(char);
+  watch.push('the end, no line break');
+  watch.end();
+  assert.equal(text, ' ✓ one.test.ts\n ✓ two.test.ts\nthe end, no line break');
+  assert.equal(watch.beats.length, 2);
+});
+
+test('the watch tells a stopped run from a slow one', () => {
+  let now = 0;
+  const make = (stallSeconds = 60) => new Watch({ stallSeconds, now: () => now, write: () => {} });
+  const at = (seconds) => (now = seconds * 1000);
+
+  // Tests running, the main thread answers, nothing happens.
+  let watch = (at(0), make());
+  for (let s = 0; s <= 60; s += 5) {
+    at(s);
+    watch.push(beatLine({ s, ticks: s, steps: 7, cpuMs: 1000 + s, running: ['a.test.ts'], waiting: ['/src/b.ts'] }));
+    assert.equal(watch.stalled(), false);
+  }
+  at(61);
+  assert.equal(watch.stalled(), true);
+  const lines = watch.describe().join('\n');
+  assert.match(lines, /main thread still answers/);
+  assert.match(lines, /used 0\.1 s of processor time in those 60 s/);
+  assert.match(lines, /not delivered: \/src\/b\.ts/);
+  assert.match(lines, /not finished: a\.test\.ts/);
+
+  // The same with a test allowed to take 100 s.
+  watch = (at(0), make());
+  for (let s = 0; s <= 110; s += 5) (at(s), watch.push(beatLine({ s, longest: 100 })));
+  assert.equal(watch.stalled(), false);
+  for (let s = 115; s <= 120; s += 5) (at(s), watch.push(beatLine({ s, longest: 100 })));
+  assert.equal(watch.stalled(), true);
+
+  // Before the tests a main thread that answers is enough.
+  watch = (at(0), make());
+  for (let s = 0; s <= 300; s += 5) (at(s), watch.push(beatLine({ s, phase: 0, ticks: s })));
+  assert.equal(watch.stalled(), false);
+
+  // Not a word from the process, whatever its tests are allowed.
+  watch = (at(0), make());
+  watch.push(beatLine({ longest: 1e6 }));
+  at(59);
+  assert.equal(watch.stalled(), false);
+  at(61);
+  assert.equal(watch.stalled(), true);
+  assert.match(watch.describe().join('\n'), /whole process has been silent for 61 s/);
+
+  // Turned off.
+  watch = (at(0), make(0));
+  at(1e6);
+  assert.equal(watch.stalled(), false);
+});
+
+test('a run that stops is ended, and says what it was doing', async () => {
+  const dir = tempDir();
+  const entry = (name, text) => {
+    fs.writeFileSync(path.join(dir, name), text);
+    return [path.join(HERE, '../console/start.cjs'), path.join(dir, name), path.join(dir, 'results.json')];
+  };
+  const run = async (args) => {
+    let text = '';
+    const result = await watchedNode(new LocalTransport(), args, {
+      cwd: dir,
+      env: { PS5_VITEST_BEAT_MS: '200', PS5_TMPDIR: path.join(dir, 'tmp') },
+      timeoutSeconds: 60,
+      stallSeconds: 2,
+      checkMs: 100,
+      onOutput: (t) => (text += t),
+    });
+    return { ...result, text };
+  };
+  const beat = "const beat = globalThis[Symbol.for('ps5-vitest.beat')];\n";
+  const [blocked, fine] = await Promise.all([
+    run(entry('blocked.mjs', `${beat}console.log('hello'); beat.phase(1); beat.step();
+      setTimeout(() => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0), 300);`)),
+    run(entry('fine.mjs', `${beat}beat.phase(1); let n = 0;
+      const t = setInterval(() => { beat.step(); if (++n === 40) { clearInterval(t); console.log('done'); } }, 100);`)),
+  ]);
+  assert.ok(blocked.stalled);
+  assert.equal(blocked.text, 'hello\n');
+  assert.match(blocked.stalled.lines.join('\n'), /main thread is blocked/);
+  assert.equal(fine.stalled, null);
+  assert.equal(fine.code, 0);
+  assert.equal(fine.text, 'done\n');
 });

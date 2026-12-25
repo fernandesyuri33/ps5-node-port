@@ -46,7 +46,7 @@ Environment
 Exit code
   0 all tests passed     1 tests failed     2 wrong usage or configuration
   3 console unavailable (off, busy, paused, or slow with --if-fast)
-  4 the run itself failed or hit its time limit
+  4 the run itself failed, hit its time limit, or stopped twice
 `;
 
 const COMMANDS = ['run', 'sync', 'doctor', 'init', 'pause', 'resume', 'help'];

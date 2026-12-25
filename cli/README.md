@@ -90,7 +90,7 @@ Anything else goes to vitest as it is: `ps5-vitest src/orders`, `ps5-vitest -t "
 | 1 | Tests failed |
 | 2 | Wrong usage or configuration |
 | 3 | The console is unavailable: off, no daemon, no Node binary, `PS5_WORKER` not set, paused with `ps5-vitest pause`, busy with another run for longer than `--wait`, or slow with `--if-fast` |
-| 4 | The run itself failed or hit its time limit |
+| 4 | The run itself failed, hit its time limit, or stopped making progress twice |
 
 A caller that wants to fall back to the PC does it on 3: `ps5-vitest "$@"; [ $? -eq 3 ] && vitest run "$@"`.
 
@@ -116,6 +116,7 @@ A caller that wants to fall back to the PC does it on 3: `ps5-vitest "$@"; [ $? 
 | `dependencies.keepTypes` | `true` also sends type declarations, source maps and READMEs of the packages. Default: left out |
 | `threads` | Test threads on the console. Default: 4. More than 5 did not help in what was measured |
 | `timeoutSeconds` | Limit for the test run. Default: 900 |
+| `stallSeconds` | How long a run may go on without any progress before it is ended and started again, once (see How It Works). Default: 60. `0` turns this off |
 | `env` | Environment variables for the run on the console |
 | `pc.files` | Patterns, relative to `root`, of test files that run on the PC (see below) |
 | `pc.retryFailed` | `true` runs a test file that failed on the console again on the PC, whose answer counts. Default: `false` |
@@ -183,6 +184,8 @@ This is repeated only when the list of packages or a version changes. Type decla
 
 **The run.** vitest is started on the console with `--pool=threads` (the console starts no child processes), one thread for the bundler, and a preload that gives `os.tmpdir()` a directory that exists (the console has no `/tmp`, and Node there ignores `TMPDIR`) and `os.homedir()` an empty one (it has no home directory, and libraries that look for their settings there would fail). The output is passed on with the console's paths replaced by the PC's; the console's address is never printed.
 
+**A run that stops.** Once in a while a run on the console stops half-way and never ends; the cause is not known yet. So the process there reports every five seconds, from a thread of its own, how many tests and files have started or ended, whether the main thread answers, how much processor time was used, which test files are not finished and which modules vite still owes. The tool takes those lines out of the output. When nothing has moved for `stallSeconds`, or for 15 seconds longer than the longest time limit of a test in the run, it ends the run, prints what it knows, and starts it again once. The files on the PC go on meanwhile. If the second try stops too, the exit code is 4. `--timeout` applies to each try. Each stop is also added to `stalls.jsonl` in the cache directory.
+
 **One run at a time.** A lock file in the cache directory makes a second `ps5-vitest` on the same PC wait for the first. Two test runs on the console at once make both slow.
 
 **A pause for the console's owner.** The console is also somebody's console. `ps5-vitest pause` writes a file in the cache directory, and until `ps5-vitest resume` removes it, every run on this PC ends with exit code 3 before the console is asked anything. Scripts and agents that fall back to the PC on 3 need no change. `--local` runs are not affected.
@@ -220,7 +223,9 @@ The 10 files on the PC took 21 s, while the console was still running. Seven of 
 
 Also checked: exit code 3 when the daemon does not answer and when `PS5_WORKER` is not set (0.3 s to say so); a second run started while the first was on the console waited for it and then ran.
 
-Not measured: the console's slow state through this tool (by hand, the same kind of suite took five to eight times the PC's time), a project with `jsdom`, more than one console, stopping a run half-way.
+The watch for runs that stop was tried on the console with a test that blocks its thread for good on the first try: ended after 25 s without progress (the test was allowed 25 s, `stallSeconds` was 12), started again, finished in 3.0 s, 36 s for the whole command. The longest time without progress in a normal run of 303 test files was 3.2 s.
+
+Not measured: the console's slow state through this tool (by hand, the same kind of suite took five to eight times the PC's time), a project with `jsdom`, more than one console.
 
 ## Limits
 
@@ -233,7 +238,7 @@ Not measured: the console's slow state through this tool (by hand, the same kind
 - **Tests with a time limit that involves the disk** can need a higher `--testTimeout`: writing files on the console is several times slower than on a PC.
 - **Speed depends on the console's state.** With nothing open on it, memory is slow and a test run takes five to eight times a PC's time; with an application open behind the home screen, about twice.
 - **A suite that has to pass as a whole** can take longer than its time limit in the slow state. `--if-fast` refuses the run instead. The refusal was checked by lowering the limit, not on a console in its slow state.
-- **Stopping the command (Ctrl-C)** closes the connection to the daemon, and the daemon ends a job whose client went away. That is how ps5-worker is written; it was not tried with this tool.
+- **Stopping the command (Ctrl-C)** closes the connection to the daemon, and the daemon ends a job whose client went away. The watch ends a run the same way.
 - **Not tried:** browser-like environments (`jsdom`, `happy-dom`; the tool sends the package when it sees one named), coverage, watch mode (the tool always runs once), vite before 8, Windows.
 
 ## The Tool's Own Tests

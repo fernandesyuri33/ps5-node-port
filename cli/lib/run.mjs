@@ -12,11 +12,14 @@ import { describePause, readPause } from './pause.mjs';
 import { countResults, escapeGlob, fileState, matchFiles, mergeResults, passesFilters, RETRY_LIMIT, splitArgs, startOnPc } from './pc.mjs';
 import { STATE_DIR, sync } from './sync.mjs';
 import { ConsoleTransport, LocalTransport } from './transport.mjs';
+import { Watch } from './watch.mjs';
 import { hashBytes, hashText, replaceAll, seconds, UserError } from './util.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** Scripts that run where the tests run, by their name under .ps5-vitest/. */
 const CONSOLE_SCRIPTS = {
+  'beat.cjs': path.join(HERE, '../console/beat.cjs'),
+  'progress-reporter.mjs': path.join(HERE, '../console/progress-reporter.mjs'),
   'apply.cjs': path.join(HERE, '../console/apply.cjs'),
   'unpack.cjs': path.join(HERE, '../../tools/unpack.js'),
   'start.cjs': path.join(HERE, '../console/start.cjs'),
@@ -184,6 +187,46 @@ export async function requireFast(transport, limit, log) {
   log(`the console is in its fast state (${ns} ns per memory read)`);
 }
 
+/** Milliseconds between two reports of the run on how it is doing. */
+const BEAT_MS = 5000;
+
+/**
+ * One run of vitest under the watch: like `transport.node`, but a run
+ * that makes no progress for `stallSeconds` is ended. Then `stalled` in
+ * the result holds what is known about it, as lines of text.
+ */
+export async function watchedNode(transport, args, { stallSeconds, checkMs = 1000, onOutput, ...options }) {
+  const watch = new Watch({ stallSeconds, write: onOutput });
+  let stop = null;
+  let stalled = null;
+  const timer = setInterval(() => {
+    if (stalled || !stop || !watch.stalled()) return;
+    stalled = { seconds: Math.round((Date.now() - watch.movedAt) / 1000), lines: watch.describe(), beats: watch.beats };
+    stop();
+  }, checkMs);
+  try {
+    const result = await transport.node(args, { ...options, onOutput: (chunk) => watch.push(chunk), onStart: (f) => (stop = f) });
+    return { ...result, stalled };
+  } catch (error) {
+    // Ending the client on purpose is not a lost console.
+    if (!stalled) throw error;
+    return { code: -1, timedOut: false, note: '', stalled };
+  } finally {
+    clearInterval(timer);
+    watch.end();
+  }
+}
+
+/** Waits until the console has ended the job; false when it does not. */
+async function jobEnded(transport, jobsBefore) {
+  for (let i = 0; i < 10; i++) {
+    const status = await transport.status().catch(() => null);
+    if (status && !(status.jobs_active > jobsBefore)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  return false;
+}
+
 /**
  * Runs the tests. Returns `{ exitCode, results }`; exit codes as in the
  * README: 0 passed, 1 tests failed, 3 console unavailable, 4 the run
@@ -271,7 +314,7 @@ export async function run(config, options) {
     if (!has(userArgs, '--pool')) args.push('--pool=threads');
     if (!has(userArgs, '--maxWorkers')) args.push(`--maxWorkers=${options.threads ?? config.threads}`);
     if (!has(userArgs, '--reporter')) args.push('--reporter=default');
-    args.push('--reporter=json', `--outputFile.json=${state('results.json')}`);
+    args.push(`--reporter=${state('progress-reporter.mjs')}`, '--reporter=json', `--outputFile.json=${state('results.json')}`);
     for (const rel of planned.pc.matched) args.push(`--exclude=${escapeGlob(path.posix.relative(planned.vitestRoot, rel))}`);
     if (pcFiles.length) args.push('--passWithNoTests');
     // A run that stopped at the first failure says nothing of the files
@@ -285,28 +328,55 @@ export async function run(config, options) {
       ...BUNDLER_ENV,
       ...(color ? { FORCE_COLOR: '1' } : { NO_COLOR: '1' }),
       PS5_TMPDIR: state('tmp'),
+      PS5_VITEST_BEAT_MS: String(BEAT_MS),
       ...config.env,
     };
     const timeoutSeconds = options.timeoutSeconds ?? config.timeoutSeconds;
-    let unhandled = false;
-    const out = rewriter(transport, remoteRoot, config.root, (text) => {
-      if (/caught \d+ unhandled error/.test(text)) unhandled = true;
-      process.stdout.write(text);
-    });
     const onPc = (files) =>
       startOnPc(config, { files, args: options.vitestArgs, timeoutSeconds, resultsFile: path.join(cacheDir, `results.pc.${process.pid}.json`) });
     if (pcFiles.length) {
       log(`${pcFiles.length} test files run on this PC meanwhile`);
       pcRun = onPc(pcFiles);
     }
-    const runStarted = Date.now();
-    const result = await transport.node(args, {
-      cwd: planned.vitestRoot === '.' ? remoteRoot : `${remoteRoot}/${planned.vitestRoot}`,
-      env,
-      timeoutSeconds,
-      onOutput: (chunk) => out.push(chunk),
-    });
-    out.end();
+    const where = options.local ? 'this PC (local mode)' : 'the console';
+    let unhandled = false;
+    let runStarted = 0;
+    const once = async () => {
+      unhandled = false;
+      runStarted = Date.now();
+      const out = rewriter(transport, remoteRoot, config.root, (text) => {
+        if (/caught \d+ unhandled error/.test(text)) unhandled = true;
+        process.stdout.write(text);
+      });
+      const result = await watchedNode(transport, args, {
+        cwd: planned.vitestRoot === '.' ? remoteRoot : `${remoteRoot}/${planned.vitestRoot}`,
+        env,
+        timeoutSeconds,
+        stallSeconds: config.stallSeconds,
+        onOutput: (chunk) => out.push(chunk),
+      });
+      out.end();
+      if (result.stalled) {
+        log(`the run on ${where} stopped making progress ${result.stalled.seconds} s ago and was ended`);
+        for (const line of result.stalled.lines) log(`  ${line}`);
+        const kept = path.join(cacheDir, 'stalls.jsonl');
+        fs.appendFileSync(kept, JSON.stringify({ at: new Date().toISOString(), where: transport.kind, args: userArgs, ...result.stalled }) + '\n');
+      }
+      return result;
+    };
+    let result = await once();
+    if (result.stalled) {
+      if (!(await jobEnded(transport, status?.jobs_active ?? 0))) {
+        log(`${where} still has the job that was ended; not trying again`);
+        return { exitCode: 4, results: null };
+      }
+      log('starting it again, once; the output above does not count');
+      result = await once();
+      if (result.stalled) {
+        log(`stopped twice: run these tests on the PC, or raise "stallSeconds" (${config.stallSeconds}) if they are only slow`);
+        return { exitCode: 4, results: null };
+      }
+    }
 
     const resultsFile = options.json ? path.resolve(options.json) : path.join(cacheDir, 'results.json');
     fs.rmSync(resultsFile, { force: true });
@@ -327,7 +397,6 @@ export async function run(config, options) {
       }
     }
 
-    const where = options.local ? 'this PC (local mode)' : 'the console';
     if (result.timedOut) {
       log(`no end in ${timeoutSeconds} s on ${where}; the run was stopped. Raise "timeoutSeconds" or --timeout`);
       return { exitCode: 4, results: null };

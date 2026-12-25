@@ -99,8 +99,10 @@ export class ConsoleTransport {
     return replaceAll(String(text), this.address, '<console>');
   }
 
-  async client_(args, options) {
-    const result = await runProcess('python3', [this.client, ...args], options);
+  async client_(args, { onStart, ...options }) {
+    const running = runProcess('python3', [this.client, ...args], options);
+    onStart?.(running.stop);
+    const result = await running;
     result.stderr = this.mask(result.stderr);
     return result;
   }
@@ -138,9 +140,11 @@ export class ConsoleTransport {
   /**
    * Runs Node on the console. `cwd` and `env` travel as the port's own
    * `--ps5-cwd` and `--ps5-env` arguments: a job there starts with
-   * neither. Returns `{ code, timedOut }`.
+   * neither. Returns `{ code, timedOut }`. `onStart` is given a function
+   * that ends the run: the client goes away, and the daemon then ends the
+   * job it was running for it.
    */
-  async node(args, { cwd, env = {}, timeoutSeconds, onOutput }) {
+  async node(args, { cwd, env = {}, timeoutSeconds, onOutput, onStart }) {
     const all = [];
     if (cwd) all.push(`--ps5-cwd=${cwd}`);
     for (const [name, value] of Object.entries(env)) all.push(`--ps5-env=${name}=${value}`);
@@ -152,7 +156,7 @@ export class ConsoleTransport {
     try {
       const result = await this.client_(
         ['run', this.nodePath, '--timeout', String(timeoutSeconds), '--args-file', file],
-        { timeoutMs: (timeoutSeconds + 60) * 1000, onOutput },
+        { timeoutMs: (timeoutSeconds + 60) * 1000, onOutput, onStart },
       );
       if (result.code === 2 && /ps5ctl:/.test(result.stderr)) {
         throw new UserError(`lost the console during the run: ${result.stderr.trim()}`, UNAVAILABLE);
@@ -199,14 +203,16 @@ export class LocalTransport {
     return true;
   }
 
-  async node(args, { cwd, env = {}, timeoutSeconds, onOutput }) {
-    const result = await runProcess(process.execPath, args, {
+  async node(args, { cwd, env = {}, timeoutSeconds, onOutput, onStart }) {
+    const running = runProcess(process.execPath, args, {
       cwd,
       env: { ...process.env, ...env, NAPI_RS_FORCE_WASI: '1' },
       timeoutMs: timeoutSeconds * 1000,
       onOutput,
       mergeStderr: true,
     });
+    onStart?.(running.stop);
+    const result = await running;
     return { code: result.code, timedOut: result.killed, note: result.stderr.trim() };
   }
 }

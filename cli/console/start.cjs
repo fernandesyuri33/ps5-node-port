@@ -6,7 +6,8 @@
 // the Node process that becomes vitest. Before handing over it gives
 // os.tmpdir() a directory that exists (see tmpdir-preload.cjs), empties
 // that directory, and removes the results of the run before, so a
-// results file found afterwards is this run's.
+// results file found afterwards is this run's. It also starts the thread
+// that reports how the run is doing (see beat.cjs).
 "use strict";
 
 const fs = require("node:fs");
@@ -20,6 +21,7 @@ if (!entry || !results) {
   console.error("usage: start.cjs <vitest entry> <results file> <vitest arguments ...>");
   process.exit(2);
 }
+if (Number(process.env.PS5_VITEST_BEAT_MS) > 0) require("./beat.cjs").start(Number(process.env.PS5_VITEST_BEAT_MS));
 fs.rmSync(results, { force: true });
 if (process.env.PS5_TMPDIR) {
   for (const name of fs.readdirSync(os.tmpdir())) {

@@ -9,7 +9,7 @@ import { parseJsonc, UserError } from './util.mjs';
 export const CONFIG_NAME = 'ps5-vitest.config.json';
 
 const KNOWN = {
-  top: ['name', 'root', 'files', 'exclude', 'defaultExclude', 'vitest', 'dependencies', 'threads', 'timeoutSeconds', 'env', 'pc', 'fastMemoryNs', 'console', '$schema'],
+  top: ['name', 'root', 'files', 'exclude', 'defaultExclude', 'vitest', 'dependencies', 'threads', 'timeoutSeconds', 'stallSeconds', 'env', 'pc', 'fastMemoryNs', 'console', '$schema'],
   vitest: ['config', 'root', 'aliasesFrom', 'aliases', 'test', 'args'],
   dependencies: ['add', 'skip', 'keepTypes'],
   pc: ['files', 'retryFailed', 'command', 'threads'],
@@ -94,6 +94,7 @@ export function loadConfig(file) {
     },
     threads: Number.isInteger(raw.threads) && raw.threads > 0 ? raw.threads : 4,
     timeoutSeconds: raw.timeoutSeconds > 0 ? raw.timeoutSeconds : 900,
+    stallSeconds: raw.stallSeconds >= 0 ? raw.stallSeconds : 60,
     env: raw.env ?? {},
     pc: {
       files: raw.pc?.files ?? [],
