@@ -230,10 +230,14 @@ async function jobEnded(transport, jobsBefore) {
 /**
  * Runs the tests. Returns `{ exitCode, results }`; exit codes as in the
  * README: 0 passed, 1 tests failed, 3 console unavailable, 4 the run
- * itself failed.
+ * itself failed. For the summary it also returns `clean`, `onlyThere`,
+ * `notes`, `where` and `resultsFile` (see summary.mjs). `options.write`
+ * takes vitest's output; default: standard output.
  */
 export async function run(config, options) {
   const log = options.log;
+  const write = options.write ?? ((text) => process.stdout.write(text));
+  const notes = [];
   const started = Date.now();
   // Read first: a paused console costs the caller nothing but this.
   const paused = options.local ? null : readPause();
@@ -346,7 +350,7 @@ export async function run(config, options) {
       runStarted = Date.now();
       const out = rewriter(transport, remoteRoot, config.root, (text) => {
         if (/caught \d+ unhandled error/.test(text)) unhandled = true;
-        process.stdout.write(text);
+        write(text);
       });
       const result = await watchedNode(transport, args, {
         cwd: planned.vitestRoot === '.' ? remoteRoot : `${remoteRoot}/${planned.vitestRoot}`,
@@ -371,6 +375,7 @@ export async function run(config, options) {
         return { exitCode: 4, results: null };
       }
       log('starting it again, once; the output above does not count');
+      notes.push(`the run on ${where} stopped making progress and was started again`);
       result = await once();
       if (result.stalled) {
         log(`stopped twice: run these tests on the PC, or raise "stallSeconds" (${config.stallSeconds}) if they are only slow`);
@@ -412,16 +417,20 @@ export async function run(config, options) {
       log(`${place}: test files ${files.passed} passed, ${files.failed} failed, ${files.skipped} skipped; tests ${tests.passed} passed, ${tests.failed} failed (run ${seconds(ms)})`);
     };
     report(where, results, Date.now() - runStarted);
-    if (result.code !== 0 && result.code !== 1) return { exitCode: 4, results };
+    if (result.code !== 0 && result.code !== 1) {
+      log(`vitest ended with code ${result.code} on ${where}${result.note ? `: ${result.note}` : ''}`);
+      return { exitCode: 4, results, notes, where, resultsFile };
+    }
 
     // Failed files and errors outside any test both end vitest with 1.
     const failedThere = results.testResults.filter((f) => fileState(f) === 'failed');
+    let onlyThere = [];
     let clean = result.code === 0 || (failedThere.length > 0 && !unhandled);
     const finishOnPc = async (started_, title) => {
       const pc = await started_.done;
       pcRun = null;
       log(title);
-      process.stdout.write(pc.output);
+      write(pc.output);
       if (pc.timedOut || !pc.results) {
         log(pc.timedOut ? `no end in ${timeoutSeconds} s on this PC; the run was stopped` : `vitest ended with code ${pc.code} on this PC and left no results`);
         return false;
@@ -438,14 +447,15 @@ export async function run(config, options) {
       const rels = failedThere.map((f) => path.relative(config.root, f.name).split(path.sep).join('/'));
       if (rels.length > RETRY_LIMIT) {
         log(`${rels.length} files failed; more than ${RETRY_LIMIT} are not tried again on this PC`);
+        notes.push(`more than ${RETRY_LIMIT} files failed on ${where}, so none was tried again on this PC`);
       } else {
         log(`${rels.length} files failed on ${where}; trying them on this PC, whose answer counts`);
         pcRun = onPc(rels);
         complete = await finishOnPc(pcRun, 'the second try, on this PC:');
         if (complete) {
           const state_ = new Map(results.testResults.map((f) => [f.name, fileState(f)]));
-          const passed = failedThere.filter((f) => state_.get(f.name) !== 'failed');
-          if (passed.length) log(`failed only on ${where}: ${passed.map((f) => path.relative(config.root, f.name)).join(', ')}`);
+          onlyThere = failedThere.filter((f) => state_.get(f.name) !== 'failed');
+          if (onlyThere.length) log(`failed only on ${where}: ${onlyThere.map((f) => path.relative(config.root, f.name)).join(', ')}`);
         }
       }
     }
@@ -458,7 +468,7 @@ export async function run(config, options) {
         `tests ${tests.passed} passed, ${tests.failed} failed (whole command ${seconds(Date.now() - started)})`,
     );
     log(`results: ${resultsFile}`);
-    return { exitCode: passed ? 0 : complete ? 1 : 4, results };
+    return { exitCode: passed ? 0 : complete ? 1 : 4, results, clean, onlyThere, notes, where, resultsFile };
   } finally {
     pcRun?.stop();
     release();

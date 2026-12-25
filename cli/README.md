@@ -74,6 +74,7 @@ npm install --save-dev /path/to/ps5-node-port
 | `-c, --config <file>` | The configuration to use. Default: the nearest `ps5-vitest.config.json` going up from the current directory |
 | `--threads <n>` | Test threads on the console. Default: `threads` of the configuration, or 4 |
 | `--timeout <seconds>` | Limit for the test run. Default: `timeoutSeconds`, or 900 |
+| `--summary` | Print only the result and what failed, in a few lines; the whole output goes to a file (see below) |
 | `--json <file>` | Where to write vitest's JSON results, with the PC's paths. Default: a file in the cache directory, named at the end of the run |
 | `--local` | Run in a directory of this PC instead of the console, with the same files and settings. Tells a failure of the console from a failure of the setup |
 | `--no-sync` | Run with what the console already has |
@@ -93,6 +94,27 @@ Anything else goes to vitest as it is: `ps5-vitest src/orders`, `ps5-vitest -t "
 | 4 | The run itself failed, hit its time limit, or stopped making progress twice |
 
 A caller that wants to fall back to the PC does it on 3: `ps5-vitest "$@"; [ $? -eq 3 ] && vitest run "$@"`.
+
+### A Short Answer
+
+The output of a large suite is a line or more per test file, and a coding agent that calls the tool pays for reading each one. With `--summary` the tool prints this instead:
+
+```
+FAILED: test files 917 passed, 1 failed, 96 skipped; tests 9469 passed, 1 failed (289 s)
+
+Failed (1 file):
+  src/orders/total.test.ts
+    order total rounds half up:12
+      AssertionError: expected 10 to be 11 // Object.is equality
+
+Failed only on the console, passed on this PC (1 file):
+  test/build-script.test.ts (12 tests)
+
+Full output: /home/me/.cache/ps5-vitest/my-project/output/20261225-190000-4711.log
+Results: /home/me/.cache/ps5-vitest/my-project/results.json
+```
+
+It is made from vitest's JSON results by fixed rules: each failed test with its line and the first line of its error, up to 20 files and 30 tests, and the number of the ones left out. "Failed only on the console" needs `pc.retryFailed` (see below). An error outside any test, a run that was started again and a run that did not finish are said too, the last one with the end of the output. The last 10 outputs of a project are kept. Exit codes are the same, and messages about wrong usage or an unavailable console still go to standard error.
 
 ## Configuration
 

@@ -15,6 +15,7 @@ import { acquireLock } from '../lib/lock.mjs';
 import { describePause, pause, readPause, resume } from '../lib/pause.mjs';
 import { countResults, escapeGlob, matchFiles, mergeResults, passesFilters, splitArgs, startOnPc } from '../lib/pc.mjs';
 import { requireFast, watchedNode } from '../lib/run.mjs';
+import { OutputFile, summarize } from '../lib/summary.mjs';
 import { writeTarGz } from '../lib/tar.mjs';
 import { LocalTransport } from '../lib/transport.mjs';
 import { Watch } from '../lib/watch.mjs';
@@ -234,6 +235,7 @@ test('command line: own options are taken, the rest goes to vitest', () => {
   assert.equal(a.threads, 5);
   assert.equal(a.local, true);
   assert.deepEqual(a.vitestArgs, ['src/a.test.ts', '-t', 'adds', '--testTimeout=20000']);
+  assert.equal(parseArgs(['--summary', 'src']).summary, true);
   const b = parseArgs(['sync', '--dry-run', '--', '--config', 'kept']);
   assert.equal(b.command, 'sync');
   assert.equal(b.dryRun, true);
@@ -493,4 +495,71 @@ test('a run that stops is ended, and says what it was doing', async () => {
   assert.equal(fine.stalled, null);
   assert.equal(fine.code, 0);
   assert.equal(fine.text, 'done\n');
+});
+
+test('summary: what failed, where, and nothing else', () => {
+  const dir = tempDir();
+  const output = new OutputFile(path.join(dir, 'output'));
+  output.write(' ✓ a.test.ts (900 tests)\n');
+  output.log('files: 3 needed');
+  const failedTest = (title, message) => ({ status: 'failed', fullName: `suite ${title}`, title, failureMessages: [message] });
+  const bad = {
+    name: '/p/b.test.ts',
+    status: 'failed',
+    assertionResults: [{ status: 'passed', title: 'x' }, failedTest('adds', '\x1b[31mAssertionError: expected 1 to be 2\x1b[39m\n    at /p/src/b.ts:3:1\n    at /p/b.test.ts:14:5')],
+  };
+  const results = { testResults: [{ name: '/p/a.test.ts', status: 'passed', assertionResults: [{ status: 'passed' }] }, bad, { name: '/p/c.test.ts', status: 'failed', message: 'Error: no module x\nmore', assertionResults: [] }] };
+  const onlyThere = [{ name: '/p/d.test.ts', status: 'failed', assertionResults: [failedTest('y', 'spawn ENOSYS')] }];
+  const text = summarize({ exitCode: 1, results, onlyThere, notes: ['started again'], resultsFile: '/r.json' }, { root: '/p', output, ms: 61000 });
+  assert.equal(
+    text,
+    `FAILED: test files 1 passed, 2 failed, 0 skipped; tests 2 passed, 1 failed (61 s)
+Note: started again
+
+Failed (2 files):
+  b.test.ts
+    suite adds:14
+      AssertionError: expected 1 to be 2
+  c.test.ts
+    Error: no module x
+
+Failed only on the console, passed on this PC (1 file):
+  d.test.ts (1 test)
+
+Full output: ${output.file}
+Results: /r.json
+`,
+  );
+  assert.equal(fs.readFileSync(output.file, 'utf8'), ' ✓ a.test.ts (900 tests)\n[ps5-vitest] files: 3 needed\n');
+
+  // Many failures stay short, and what is left out is counted.
+  const many = { testResults: Array.from({ length: 25 }, (_, i) => ({ ...bad, name: `/p/${i}.test.ts`, assertionResults: [failedTest('p', 'no'), failedTest('q', 'x'.repeat(5000))] })) };
+  const long = summarize({ exitCode: 1, results: many }, { root: '/p', output, ms: 1 });
+  assert.match(long, /and 10 more failed tests in these files\n  and 5 more files\n/);
+  assert.ok(long.length < 12000);
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('summary: an error outside any test, and a run that did not finish', () => {
+  const dir = tempDir();
+  const output = new OutputFile(path.join(dir, 'output'));
+  output.write(' ✓ a.test.ts\nVitest caught 1 unhandled error during the test run.\nError: late\n');
+  const results = { testResults: [{ name: '/p/a.test.ts', status: 'passed', assertionResults: [{ status: 'passed' }] }] };
+  const unclean = summarize({ exitCode: 1, results, clean: false }, { root: '/p', output, ms: 1 });
+  assert.match(unclean, /^FAILED: .*1 passed, 0 failed/);
+  assert.match(unclean, /An error outside any test:\n  Vitest caught 1.*\n  Error: late\n/);
+  output.log('stopped twice: run these tests on the PC');
+  const broken = summarize({ exitCode: 4, results: null }, { root: '/p', output, ms: 1 });
+  assert.match(broken, /^THE RUN ITSELF FAILED: no results/);
+  assert.match(broken, /What the tool said last:\n  stopped twice/);
+  assert.match(summarize({ exitCode: 0, results }, { root: '/p', output, ms: 1 }), /^PASSED: .*\n\nFull output: .*\n$/);
+
+  // The last ten outputs stay.
+  for (let i = 10; i < 25; i++) fs.writeFileSync(path.join(dir, 'output', `20200101-0000${i}-1.log`), '');
+  fs.rmSync(output.file); // its name has the second in it, and `last` can be made in the same one
+  const last = new OutputFile(path.join(dir, 'output'));
+  const left = fs.readdirSync(path.join(dir, 'output'));
+  assert.equal(left.length, 10);
+  assert.ok(left.includes(path.basename(last.file)) && left.includes('20200101-000024-1.log'));
+  fs.rmSync(dir, { recursive: true });
 });

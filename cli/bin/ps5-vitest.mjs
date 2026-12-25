@@ -3,9 +3,10 @@
 // ps5-vitest: run a project's vitest tests on a PlayStation 5.
 import fs from 'node:fs';
 import path from 'node:path';
-import { CONFIG_NAME, findConfig, loadConfig } from '../lib/config.mjs';
+import { cacheDirFor, CONFIG_NAME, findConfig, loadConfig } from '../lib/config.mjs';
 import { toolVersions } from '../lib/deps.mjs';
 import { plan, run, warnings } from '../lib/run.mjs';
+import { OutputFile, summarize } from '../lib/summary.mjs';
 import { ConsoleTransport } from '../lib/transport.mjs';
 import { describePause, pause, readPause, resume } from '../lib/pause.mjs';
 import { UserError } from '../lib/util.mjs';
@@ -24,6 +25,8 @@ Options
   -c, --config <file>   the project's ${CONFIG_NAME} (default: nearest one going up)
   --threads <n>         test threads on the console (default: "threads" of the config, or 4)
   --timeout <seconds>   limit for the test run (default: "timeoutSeconds", or 900)
+  --summary             print only the result and what failed, a few lines; the
+                        whole output goes to a file, named at the end
   --json <file>         where to write vitest's JSON results, with this PC's paths
   --local               run in a directory of this PC instead of the console,
                         with the same files and settings
@@ -51,7 +54,7 @@ Exit code
 
 const COMMANDS = ['run', 'sync', 'doctor', 'init', 'pause', 'resume', 'help'];
 const VALUE = { '-c': 'config', '--config': 'config', '--threads': 'threads', '--timeout': 'timeout', '--json': 'json', '--wait': 'wait' };
-const FLAG = { '--local': 'local', '--no-sync': 'noSync', '--dry-run': 'dryRun', '--if-fast': 'ifFast', '--verbose': 'verbose', '-h': 'help', '--help': 'help' };
+const FLAG = { '--local': 'local', '--no-sync': 'noSync', '--dry-run': 'dryRun', '--if-fast': 'ifFast', '--summary': 'summary', '--verbose': 'verbose', '-h': 'help', '--help': 'help' };
 
 export function parseArgs(argv) {
   const options = { command: 'run', vitestArgs: [] };
@@ -172,8 +175,16 @@ async function main() {
   }
 
   const config = loadConfig(findConfig(options.config, process.cwd()));
-  const { exitCode } = await run(config, {
-    log,
+  // A dry run and a sync are short, and have no results to sum up.
+  const output = options.summary && options.command === 'run' && !options.dryRun ? new OutputFile(path.join(cacheDirFor(config.name), 'output')) : null;
+  if (output) {
+    process.env.NO_COLOR = '1';
+    log(`the whole output goes to ${output.file}`);
+  }
+  const started = Date.now();
+  const outcome = await run(config, {
+    log: output ? (line) => output.log(line) : log,
+    write: output ? (text) => output.write(text) : undefined,
     local: options.local === true,
     noSync: options.noSync === true,
     dryRun: options.dryRun === true,
@@ -186,7 +197,8 @@ async function main() {
     json: options.json,
     vitestArgs: options.vitestArgs,
   });
-  return exitCode;
+  if (output) process.stdout.write(summarize(outcome, { root: config.root, output, ms: Date.now() - started }));
+  return outcome.exitCode;
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(new URL(import.meta.url).pathname)) {
