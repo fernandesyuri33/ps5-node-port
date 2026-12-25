@@ -13,6 +13,8 @@ import { diffManifests, hashFiles, listFiles } from '../lib/files.mjs';
 import { packageName, scanImports } from '../lib/imports.mjs';
 import { acquireLock } from '../lib/lock.mjs';
 import { describePause, pause, readPause, resume } from '../lib/pause.mjs';
+import { countResults, escapeGlob, matchFiles, mergeResults, passesFilters, splitArgs, startOnPc } from '../lib/pc.mjs';
+import { requireFast } from '../lib/run.mjs';
 import { writeTarGz } from '../lib/tar.mjs';
 import { globToRegExp, matcher, parseJsonc, UserError } from '../lib/util.mjs';
 
@@ -288,4 +290,112 @@ test('pause: on, off, and a run that is refused with exit code 3 before the cons
     fs.rmSync(cache, { recursive: true, force: true });
     fs.rmSync(project, { recursive: true, force: true });
   }
+});
+
+test('files for the PC: patterns, filters, arguments', () => {
+  const rels = ['app/src/a.test.ts', 'app/src/db/b.test.ts', 'app/src/db/c.test.ts', 'app/src/[id].test.ts'];
+  assert.deepEqual(matchFiles(rels, ['app/src/a.test.ts', 'app/src/db/**', 'gone.test.ts']), {
+    matched: rels.slice(0, 3),
+    unused: ['gone.test.ts'],
+  });
+  assert.deepEqual(matchFiles(rels, []), { matched: [], unused: [] });
+
+  assert.deepEqual(splitArgs(['src/a', '-t', 'adds two', '--bail=1', '--testTimeout', '9', 'src/b', '--no-isolate']), {
+    filters: ['src/a', 'src/b'],
+    flags: [['-t', 'adds two'], ['--bail=1'], ['--testTimeout', '9'], ['--no-isolate']],
+  });
+
+  const takes = (filter) => passesFilters('/p/app/src/db/b.test.ts', filter, '/p/app');
+  assert.ok(takes([]));
+  assert.ok(takes(['src/db']));
+  assert.ok(takes(['DB/B.test']));
+  assert.ok(takes(['/p/app/src/db/b.test.ts']));
+  assert.ok(takes(['src/db/b.test.ts:12']));
+  assert.ok(takes(['nothing', './src/db/']));
+  assert.ok(!takes(['src/a']));
+  assert.ok(!takes(['/p/other']));
+
+  assert.equal(escapeGlob('src/[id]/(group)/a.test.ts'), 'src/\\[id\\]/\\(group\\)/a.test.ts');
+});
+
+test('results of the console and the PC as one: the later answer for a file counts', () => {
+  const file = (name, ...states) => ({
+    name,
+    status: states.includes('failed') ? 'failed' : 'passed',
+    assertionResults: states.map((status, i) => ({ status, title: `t${i}`, ancestorTitles: ['suite'] })),
+  });
+  const first = { success: false, startTime: 1, testResults: [file('/a', 'passed', 'passed'), file('/b', 'failed', 'passed'), file('/c', 'skipped')] };
+  const merged = mergeResults(first, { testResults: [file('/b', 'passed', 'passed'), file('/d', 'passed')] });
+  assert.deepEqual(countResults(merged), { files: { passed: 3, failed: 0, skipped: 1 }, tests: { passed: 5, failed: 0 } });
+  assert.equal(merged.success, true);
+  assert.equal(merged.numTotalTests, 6);
+  assert.equal(merged.numPassedTests, 5);
+  assert.equal(merged.startTime, 1);
+  const still = mergeResults(first, { testResults: [file('/d', 'passed')] });
+  assert.equal(still.success, false);
+  assert.equal(still.numFailedTests, 1);
+  // A file that could not be loaded fails with no test in it.
+  assert.equal(mergeResults(first, { testResults: [{ name: '/b', status: 'failed', assertionResults: [] }] }).success, false);
+  assert.equal(mergeResults(first, null), first);
+});
+
+test('the PC part: its command, its directory, its time limit', async () => {
+  const root = tempDir();
+  writeTree(root, {
+    'app/fake.mjs': `
+      import fs from 'node:fs';
+      const out = process.argv.find((a) => a.startsWith('--outputFile.json=')).slice(18);
+      if (process.argv.includes('hang')) setInterval(() => {}, 1000);
+      else fs.writeFileSync(out, JSON.stringify({ testResults: [], cwd: process.cwd(), argv: process.argv.slice(2) }));
+    `,
+  });
+  const config = (extra) => ({
+    root,
+    vitest: { root: 'app' },
+    pc: { command: [process.execPath, 'fake.mjs', ...extra], threads: 3 },
+  });
+  const resultsFile = path.join(root, 'out.json');
+  const ok = await startOnPc(config([]), {
+    files: ['app/src/a.test.ts'],
+    args: ['src', '-t', 'adds', '--maxWorkers=9'],
+    timeoutSeconds: 20,
+    resultsFile,
+  }).done;
+  assert.equal(ok.code, 0);
+  assert.equal(ok.results.cwd, fs.realpathSync(path.join(root, 'app')));
+  assert.deepEqual(ok.results.argv, [
+    'run', '--cache=false', '--maxWorkers=3', '--reporter=default', '--reporter=json', `--outputFile.json=${resultsFile}`, '-t', 'adds', 'src/a.test.ts',
+  ]);
+  const late = await startOnPc(config(['hang']), { files: ['app/a'], args: [], timeoutSeconds: 1, resultsFile }).done;
+  assert.equal(late.timedOut, true);
+  assert.equal(late.results, null);
+});
+
+test('--if-fast: exit code 3 on a slow console, and when it cannot be measured', async () => {
+  const answering = (text, code = 0) => ({
+    async node(args, { onOutput }) {
+      onOutput(text);
+      return { code, note: '' };
+    },
+  });
+  const notes = [];
+  await requireFast(answering('160\n'), 400, (line) => notes.push(line));
+  assert.match(notes[0], /fast state \(160 ns/);
+  await assert.rejects(requireFast(answering('581\n'), 400, () => {}), (e) => e instanceof UserError && e.exitCode === 3 && /slow state/.test(e.message));
+  await assert.rejects(requireFast(answering('', 1), 400, () => {}), (e) => e instanceof UserError && e.exitCode === 3);
+});
+
+test('the preload gives a home directory where there is none, and leaves a real one alone', () => {
+  const dir = tempDir();
+  const preload = path.join(HERE, '../console/tmpdir-preload.cjs');
+  const broken = path.join(dir, 'no-home.cjs');
+  fs.writeFileSync(broken, "require('node:os').homedir = () => { throw new Error('uv_os_homedir'); };");
+  const show = (requires, extra) => {
+    const { HOME, ...rest } = process.env;
+    const args = [...requires.flatMap((r) => ['--require', r]), '--input-type=module', '-e', "import { homedir, tmpdir } from 'node:os'; import fs from 'node:fs'; console.log(JSON.stringify([homedir(), process.env.HOME, tmpdir(), fs.existsSync(homedir())]))"];
+    return JSON.parse(execFileSync(process.execPath, args, { env: { ...rest, PS5_TMPDIR: path.join(dir, 'tmp'), ...extra }, encoding: 'utf8' }));
+  };
+  const made = path.join(dir, 'tmp-home');
+  assert.deepEqual(show([broken, preload], {}), [made, made, path.join(dir, 'tmp'), true]);
+  assert.deepEqual(show([preload], { HOME: dir }), [dir, dir, path.join(dir, 'tmp'), true]);
 });

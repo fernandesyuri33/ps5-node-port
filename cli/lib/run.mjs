@@ -9,6 +9,7 @@ import { BUNDLER_ENV, collectDependencies, prepareDependencies, toolVersions } f
 import { hashFiles, listFiles } from './files.mjs';
 import { acquireLock } from './lock.mjs';
 import { describePause, readPause } from './pause.mjs';
+import { countResults, escapeGlob, fileState, matchFiles, mergeResults, passesFilters, RETRY_LIMIT, splitArgs, startOnPc } from './pc.mjs';
 import { STATE_DIR, sync } from './sync.mjs';
 import { ConsoleTransport, LocalTransport } from './transport.mjs';
 import { hashBytes, hashText, replaceAll, seconds, UserError } from './util.mjs';
@@ -99,7 +100,8 @@ export function plan(config, { local, log }) {
     vitestConfig = `${remoteRoot}/${rel}`;
   }
 
-  return { cacheDir, remoteRoot, vitestRoot, projectConfig, vitestConfig, files, tools, collected, want, sources, first };
+  const pc = matchFiles(files.map((f) => f.rel), config.pc.files);
+  return { cacheDir, remoteRoot, vitestRoot, projectConfig, vitestConfig, files, tools, collected, want, sources, first, pc };
 }
 
 /** Adds the prepared node_modules to what the console must hold. */
@@ -131,6 +133,7 @@ export function warnings(planned) {
   if (notInstalled.length) {
     lines.push(`imported but not found in node_modules, left out: ${notInstalled.join(', ')}`);
   }
+  for (const pattern of planned.pc.unused) lines.push(`"pc.files" pattern matches no file: ${pattern}`);
   for (const conflict of conflicts) lines.push(`more than one version in the project, one is sent: ${conflict}`);
   return lines;
 }
@@ -159,6 +162,26 @@ function rewriter(transport, remoteRoot, localRoot, write) {
 
 function has(args, flag) {
   return args.some((a) => a === flag || a.startsWith(flag + '=') || a.startsWith(flag + '.'));
+}
+
+/**
+ * Nanoseconds per read of memory in random order. It tells the console's
+ * two states apart (about 160 and 580) in under a second.
+ */
+const MEMORY_PROBE =
+  'const n=1<<24,a=new Int32Array(n).fill(12345);let i=0;' +
+  'const go=(c)=>{for(let k=0;k<c;k++)i=(Math.imul(i,1103515245)+a[i])&(n-1)};' +
+  'go(50000);const t=process.hrtime.bigint();go(300000);Math.round(Number(process.hrtime.bigint()-t)/300000)';
+
+export async function requireFast(transport, limit, log) {
+  let output = '';
+  const result = await transport.node(['-p', MEMORY_PROBE], { timeoutSeconds: 30, onOutput: (chunk) => (output += chunk) });
+  const ns = Number.parseInt(output, 10);
+  if (result.code !== 0 || !(ns > 0)) throw new UserError(`could not measure the console's speed: ${result.note || 'no answer'}`, 3);
+  if (ns > limit) {
+    throw new UserError(`the console is in its slow state (${ns} ns per memory read, limit ${limit}): open an application on it and leave it behind the home screen, or run on the PC`, 3);
+  }
+  log(`the console is in its fast state (${ns} ns per memory read)`);
 }
 
 /**
@@ -192,11 +215,18 @@ export async function run(config, options) {
   addDependencies(planned, config, { log });
   const { remoteRoot, cacheDir } = planned;
 
+  // The files that stay on the PC, less what the caller's filters leave out.
+  const { filters } = splitArgs(options.vitestArgs ?? []);
+  const vitestDir = path.join(config.root, config.vitest.root);
+  const pcFiles = planned.pc.matched.filter((rel) => passesFilters(path.join(config.root, rel), filters, vitestDir));
+  let pcRun = null;
+
   let release = () => {};
   if (!options.local && !options.dryRun) {
     release = await acquireLock(path.join(path.dirname(cacheDir), 'console.lock'), { waitSeconds: options.waitSeconds ?? 1800, log });
   }
   try {
+    if (options.ifFast && !options.dryRun && !options.local) await requireFast(transport, config.fastMemoryNs, log);
     let synced = null;
     if (!options.noSync) {
       synced = await sync({
@@ -219,6 +249,7 @@ export async function run(config, options) {
         for (const rel of synced.remove.slice(0, 200)) log('  remove ' + rel);
       }
       log(`packages: ${Object.entries(planned.collected.dependencies).map(([n, v]) => `${n}@${v}`).join(' ') || '(none besides vitest)'}`);
+      if (pcFiles.length) log(`test files that stay on this PC: ${pcFiles.length}`);
       return { exitCode: 0, results: null };
     }
     if (options.syncOnly) return { exitCode: 0, results: null };
@@ -240,7 +271,14 @@ export async function run(config, options) {
     if (!has(userArgs, '--pool')) args.push('--pool=threads');
     if (!has(userArgs, '--maxWorkers')) args.push(`--maxWorkers=${options.threads ?? config.threads}`);
     if (!has(userArgs, '--reporter')) args.push('--reporter=default');
-    args.push('--reporter=json', `--outputFile.json=${state('results.json')}`, ...userArgs);
+    args.push('--reporter=json', `--outputFile.json=${state('results.json')}`);
+    for (const rel of planned.pc.matched) args.push(`--exclude=${escapeGlob(path.posix.relative(planned.vitestRoot, rel))}`);
+    if (pcFiles.length) args.push('--passWithNoTests');
+    // A run that stopped at the first failure says nothing of the files
+    // after it, so a second try on the PC could not make it a pass.
+    const retry = config.pc.retryFailed && !has(userArgs, '--bail');
+    if (retry) args.push('--bail=0');
+    args.push(...userArgs);
 
     const color = process.stdout.isTTY && !process.env.NO_COLOR;
     const env = {
@@ -250,7 +288,17 @@ export async function run(config, options) {
       ...config.env,
     };
     const timeoutSeconds = options.timeoutSeconds ?? config.timeoutSeconds;
-    const out = rewriter(transport, remoteRoot, config.root, (text) => process.stdout.write(text));
+    let unhandled = false;
+    const out = rewriter(transport, remoteRoot, config.root, (text) => {
+      if (/caught \d+ unhandled error/.test(text)) unhandled = true;
+      process.stdout.write(text);
+    });
+    const onPc = (files) =>
+      startOnPc(config, { files, args: options.vitestArgs, timeoutSeconds, resultsFile: path.join(cacheDir, `results.pc.${process.pid}.json`) });
+    if (pcFiles.length) {
+      log(`${pcFiles.length} test files run on this PC meanwhile`);
+      pcRun = onPc(pcFiles);
+    }
     const runStarted = Date.now();
     const result = await transport.node(args, {
       cwd: planned.vitestRoot === '.' ? remoteRoot : `${remoteRoot}/${planned.vitestRoot}`,
@@ -284,25 +332,66 @@ export async function run(config, options) {
       log(`no end in ${timeoutSeconds} s on ${where}; the run was stopped. Raise "timeoutSeconds" or --timeout`);
       return { exitCode: 4, results: null };
     }
+    // With every file on the PC there is nothing to report from the console.
+    if (!results && result.code === 0 && pcFiles.length) results = { success: true, testResults: [] };
     if (!results) {
       log(`vitest ended with code ${result.code} on ${where} and left no results${result.note ? `: ${result.note}` : ''}`);
       return { exitCode: result.code === 1 ? 1 : 4, results: null };
     }
-    // A file whose tests were all skipped comes back as "passed".
-    const count = { passed: 0, failed: 0, skipped: 0 };
-    for (const file of results.testResults ?? []) {
-      const ran = (file.assertionResults ?? []).some((a) => a.status === 'passed' || a.status === 'failed');
-      count[file.status === 'failed' ? 'failed' : ran ? 'passed' : 'skipped']++;
+    const report = (place, r, ms) => {
+      const { files, tests } = countResults(r);
+      log(`${place}: test files ${files.passed} passed, ${files.failed} failed, ${files.skipped} skipped; tests ${tests.passed} passed, ${tests.failed} failed (run ${seconds(ms)})`);
+    };
+    report(where, results, Date.now() - runStarted);
+    if (result.code !== 0 && result.code !== 1) return { exitCode: 4, results };
+
+    // Failed files and errors outside any test both end vitest with 1.
+    const failedThere = results.testResults.filter((f) => fileState(f) === 'failed');
+    let clean = result.code === 0 || (failedThere.length > 0 && !unhandled);
+    const finishOnPc = async (started_, title) => {
+      const pc = await started_.done;
+      pcRun = null;
+      log(title);
+      process.stdout.write(pc.output);
+      if (pc.timedOut || !pc.results) {
+        log(pc.timedOut ? `no end in ${timeoutSeconds} s on this PC; the run was stopped` : `vitest ended with code ${pc.code} on this PC and left no results`);
+        return false;
+      }
+      report('this PC', pc.results, pc.ms);
+      const failed = pc.results.testResults.some((f) => fileState(f) === 'failed');
+      if (pc.code !== 0 && !failed) clean = false;
+      results = mergeResults(results, pc.results);
+      return true;
+    };
+    let complete = true;
+    if (pcRun) complete = await finishOnPc(pcRun, 'the files that stay on this PC:');
+    if (complete && retry && failedThere.length > 0) {
+      const rels = failedThere.map((f) => path.relative(config.root, f.name).split(path.sep).join('/'));
+      if (rels.length > RETRY_LIMIT) {
+        log(`${rels.length} files failed; more than ${RETRY_LIMIT} are not tried again on this PC`);
+      } else {
+        log(`${rels.length} files failed on ${where}; trying them on this PC, whose answer counts`);
+        pcRun = onPc(rels);
+        complete = await finishOnPc(pcRun, 'the second try, on this PC:');
+        if (complete) {
+          const state_ = new Map(results.testResults.map((f) => [f.name, fileState(f)]));
+          const passed = failedThere.filter((f) => state_.get(f.name) !== 'failed');
+          if (passed.length) log(`failed only on ${where}: ${passed.map((f) => path.relative(config.root, f.name)).join(', ')}`);
+        }
+      }
     }
+    fs.writeFileSync(resultsFile, JSON.stringify(results));
+    if (complete && !clean) log('vitest reported an error outside any test; see its output above');
+    const { files, tests } = countResults(results);
+    const passed = complete && clean && files.failed === 0 && tests.failed === 0;
     log(
-      `${where}: test files ${count.passed} passed, ${count.failed} failed, ${count.skipped} skipped; ` +
-        `tests ${results.numPassedTests} passed, ${results.numFailedTests} failed ` +
-        `(run ${seconds(Date.now() - runStarted)}, whole command ${seconds(Date.now() - started)})`,
+      `${passed ? 'PASSED' : complete ? 'FAILED' : 'INCOMPLETE'}: test files ${files.passed} passed, ${files.failed} failed, ${files.skipped} skipped; ` +
+        `tests ${tests.passed} passed, ${tests.failed} failed (whole command ${seconds(Date.now() - started)})`,
     );
     log(`results: ${resultsFile}`);
-    if (result.code !== 0 && result.code !== 1) return { exitCode: 4, results };
-    return { exitCode: results.success && result.code === 0 ? 0 : 1, results };
+    return { exitCode: passed ? 0 : complete ? 1 : 4, results };
   } finally {
+    pcRun?.stop();
     release();
   }
 }

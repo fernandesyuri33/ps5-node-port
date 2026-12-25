@@ -30,6 +30,8 @@ Options
   --no-sync             run with what the console already has
   --dry-run             show what would be sent; change nothing
   --wait <seconds>      how long to wait for another ps5-vitest run (default: 1800)
+  --if-fast             give up with exit code 3 when the console is in its slow
+                        state (no application open on it), before sending anything
   --verbose             more detail
   -h, --help            this text
 
@@ -43,13 +45,13 @@ Environment
 
 Exit code
   0 all tests passed     1 tests failed     2 wrong usage or configuration
-  3 console unavailable (off, busy, or paused)
+  3 console unavailable (off, busy, paused, or slow with --if-fast)
   4 the run itself failed or hit its time limit
 `;
 
 const COMMANDS = ['run', 'sync', 'doctor', 'init', 'pause', 'resume', 'help'];
 const VALUE = { '-c': 'config', '--config': 'config', '--threads': 'threads', '--timeout': 'timeout', '--json': 'json', '--wait': 'wait' };
-const FLAG = { '--local': 'local', '--no-sync': 'noSync', '--dry-run': 'dryRun', '--verbose': 'verbose', '-h': 'help', '--help': 'help' };
+const FLAG = { '--local': 'local', '--no-sync': 'noSync', '--dry-run': 'dryRun', '--if-fast': 'ifFast', '--verbose': 'verbose', '-h': 'help', '--help': 'help' };
 
 export function parseArgs(argv) {
   const options = { command: 'run', vitestArgs: [] };
@@ -176,6 +178,7 @@ async function main() {
     noSync: options.noSync === true,
     dryRun: options.dryRun === true,
     verbose: options.verbose === true,
+    ifFast: options.ifFast === true,
     syncOnly: options.command === 'sync',
     threads: options.threads,
     timeoutSeconds: options.timeout,

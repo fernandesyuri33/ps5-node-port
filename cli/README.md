@@ -79,6 +79,7 @@ npm install --save-dev /path/to/ps5-node-port
 | `--no-sync` | Run with what the console already has |
 | `--dry-run` | Show how many files would be sent and which packages; change nothing |
 | `--wait <seconds>` | How long to wait for another `ps5-vitest` run on this PC to finish. Default: 1800 |
+| `--if-fast` | Measure the console's memory first (under a second) and give up with exit code 3 when it is in its slow state (see Limits). For runs too long to be worth it there |
 | `--verbose` | With `--dry-run`: name the files |
 
 Anything else goes to vitest as it is: `ps5-vitest src/orders`, `ps5-vitest -t "rounds half up"`, `ps5-vitest --testTimeout=20000 --bail=1`. A path of the PC in an argument is turned into the path on the console.
@@ -88,7 +89,7 @@ Anything else goes to vitest as it is: `ps5-vitest src/orders`, `ps5-vitest -t "
 | 0 | All tests passed |
 | 1 | Tests failed |
 | 2 | Wrong usage or configuration |
-| 3 | The console is unavailable: off, no daemon, no Node binary, `PS5_WORKER` not set, paused with `ps5-vitest pause`, or busy with another run for longer than `--wait` |
+| 3 | The console is unavailable: off, no daemon, no Node binary, `PS5_WORKER` not set, paused with `ps5-vitest pause`, busy with another run for longer than `--wait`, or slow with `--if-fast` |
 | 4 | The run itself failed or hit its time limit |
 
 A caller that wants to fall back to the PC does it on 3: `ps5-vitest "$@"; [ $? -eq 3 ] && vitest run "$@"`.
@@ -115,7 +116,12 @@ A caller that wants to fall back to the PC does it on 3: `ps5-vitest "$@"; [ $? 
 | `dependencies.keepTypes` | `true` also sends type declarations, source maps and READMEs of the packages. Default: left out |
 | `threads` | Test threads on the console. Default: 4. More than 5 did not help in what was measured |
 | `timeoutSeconds` | Limit for the test run. Default: 900 |
-| `env` | Environment variables for the run |
+| `env` | Environment variables for the run on the console |
+| `pc.files` | Patterns, relative to `root`, of test files that run on the PC (see below) |
+| `pc.retryFailed` | `true` runs a test file that failed on the console again on the PC, whose answer counts. Default: `false` |
+| `pc.command` | The program and its first arguments, up to vitest, for the files on the PC; started in `vitest.root`. Default: the project's vitest with this Node |
+| `pc.threads` | Test workers on the PC. Default: 2 |
+| `fastMemoryNs` | The limit `--if-fast` uses, in nanoseconds per memory read. Default: 400 (measured: about 160 fast, 580 slow) |
 | `console.node`, `console.workDir` | Where the Node binary and the work directories are on the console. Defaults: `/data/ps5-node/node`, `/data/ps5-node/work` |
 
 ### Two Ways To Give vitest Its Config
@@ -145,6 +151,23 @@ A caller that wants to fall back to the PC does it on 3: `ps5-vitest "$@"; [ $? 
 
 Packages of the workspace that the project reaches through links in `node_modules` need this too: the console's disk has no symbolic links, so their folders go in `files` and each gets an alias. The tool names the ones it finds.
 
+### Files That Stay on the PC
+
+A large suite has a few files the console cannot run: one starts a program, one needs a database on `localhost`, one lints the whole repository. With `pc`, one command still runs the whole suite and gives one answer:
+
+```jsonc
+"pc": {
+  "files": ["test/build-script.test.ts", "test/db/**"],
+  "retryFailed": true
+}
+```
+
+- **`files`** are left out of the run on the console and run on the PC at the same time, in the project itself, with the project's own vitest config. File filters on the command line apply to them too.
+- **`retryFailed`** is for the ones nobody listed yet. A file that fails on the console runs again on the PC, and the PC's answer counts; the tool names the files that failed only on the console, so they can go in `files`. A real failure fails twice. It is off when `--bail` is given, because a run that stopped half-way says nothing of the rest, and when more than 50 files fail. An error outside any test, which vitest reports without naming a failed file, still fails the run.
+- **`command`** is for a project that starts vitest through something else, for instance to load a `.env`: `["node", "--env-file=.env", "node_modules/vitest/vitest.mjs"]`.
+
+The exit code is 0 only when every file passed, on one side or the other. The JSON results hold both.
+
 ## How It Works
 
 **Packages.** The console cannot run `npm`, and a `node_modules` made by pnpm is all symbolic links. So the tool builds its own, on the PC, in `~/.cache/ps5-vitest/<name>/deps`:
@@ -158,7 +181,7 @@ This is repeated only when the list of packages or a version changes. Type decla
 
 **Files.** The tool keeps a record of what it sent (`.ps5-vitest/state.json` on the console: path and hash of each file) and compares it with the project on every run. A few changed files go one upload each. Many go as one `.tar.gz`, unpacked on the console by a script that also removes the files that are gone from the project. It removes only files it sent itself, so what the tests write on the console stays.
 
-**The run.** vitest is started on the console with `--pool=threads` (the console starts no child processes), one thread for the bundler, and a preload that gives `os.tmpdir()` a directory that exists (the console has no `/tmp`, and Node there ignores `TMPDIR`). The output is passed on with the console's paths replaced by the PC's; the console's address is never printed.
+**The run.** vitest is started on the console with `--pool=threads` (the console starts no child processes), one thread for the bundler, and a preload that gives `os.tmpdir()` a directory that exists (the console has no `/tmp`, and Node there ignores `TMPDIR`) and `os.homedir()` an empty one (it has no home directory, and libraries that look for their settings there would fail). The output is passed on with the console's paths replaced by the PC's; the console's address is never printed.
 
 **One run at a time.** A lock file in the cache directory makes a second `ps5-vitest` on the same PC wait for the first. Two test runs on the console at once make both slow.
 
@@ -186,6 +209,15 @@ On one console (firmware 14.10, ps5-worker 0.8.0, Node 24.11.1 of this repositor
 
 95 of the 1,004 files skip themselves without a database, in both places. The 10 files that fail on the PC fail on the console too. The 5 that fail only on the console: three start a `node` child process, one reaches a database on `localhost` that exists only on the PC, one rewrites a file several hundred times inside a 5 s limit. The pass counts on the console are the ones the same suite gave when it was copied and started by hand ([`tests/app`](../tests/app/README.md)).
 
+**The same suite with `pc`**, as one command that gives the answer of the whole suite: 994 files on the console with 5 threads, 10 on the PC with 2 workers, compared with all 1,004 on the PC with the project's own config and 6 workers. Fast state, CPU at 53 to 54 °C. Each figure is one run.
+
+| Run | Test files passed, skipped | Tests passed | Whole command | Processor time on the PC |
+| --- | --- | --- | --- | --- |
+| Console and PC | 909, 95 | 9,228 | 227 s | 44 s |
+| PC only | 909, 95 | 9,228 | 145 s, including a wait of up to 21 s for the other run's PC part | 926 s |
+
+The 10 files on the PC took 21 s, while the console was still running. Seven of them start a program, one needs the linter's setup of the whole repository, one a database, one a faster disk; the other failures of the table above went away when the files they read were listed in `files` and a variable was set.
+
 Also checked: exit code 3 when the daemon does not answer and when `PS5_WORKER` is not set (0.3 s to say so); a second run started while the first was on the console waited for it and then ran.
 
 Not measured: the console's slow state through this tool (by hand, the same kind of suite took five to eight times the PC's time), a project with `jsdom`, more than one console, stopping a run half-way.
@@ -200,6 +232,7 @@ Not measured: the console's slow state through this tool (by hand, the same kind
 - **Indirect packages can differ in version** from the project's lock file: `npm` picks them again. The packages the project names are pinned.
 - **Tests with a time limit that involves the disk** can need a higher `--testTimeout`: writing files on the console is several times slower than on a PC.
 - **Speed depends on the console's state.** With nothing open on it, memory is slow and a test run takes five to eight times a PC's time; with an application open behind the home screen, about twice.
+- **A suite that has to pass as a whole** can take longer than its time limit in the slow state. `--if-fast` refuses the run instead. The refusal was checked by lowering the limit, not on a console in its slow state.
 - **Stopping the command (Ctrl-C)** closes the connection to the daemon, and the daemon ends a job whose client went away. That is how ps5-worker is written; it was not tried with this tool.
 - **Not tried:** browser-like environments (`jsdom`, `happy-dom`; the tool sends the package when it sees one named), coverage, watch mode (the tool always runs once), vite before 8, Windows.
 

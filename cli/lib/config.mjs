@@ -9,9 +9,10 @@ import { parseJsonc, UserError } from './util.mjs';
 export const CONFIG_NAME = 'ps5-vitest.config.json';
 
 const KNOWN = {
-  top: ['name', 'root', 'files', 'exclude', 'defaultExclude', 'vitest', 'dependencies', 'threads', 'timeoutSeconds', 'env', 'console', '$schema'],
+  top: ['name', 'root', 'files', 'exclude', 'defaultExclude', 'vitest', 'dependencies', 'threads', 'timeoutSeconds', 'env', 'pc', 'fastMemoryNs', 'console', '$schema'],
   vitest: ['config', 'root', 'aliasesFrom', 'aliases', 'test', 'args'],
   dependencies: ['add', 'skip', 'keepTypes'],
+  pc: ['files', 'retryFailed', 'command', 'threads'],
   console: ['node', 'workDir'],
 };
 
@@ -48,7 +49,15 @@ export function loadConfig(file) {
   checkKeys(raw, KNOWN.top, file);
   checkKeys(raw.vitest, KNOWN.vitest, file + ' vitest');
   checkKeys(raw.dependencies, KNOWN.dependencies, file + ' dependencies');
+  checkKeys(raw.pc, KNOWN.pc, file + ' pc');
   checkKeys(raw.console, KNOWN.console, file + ' console');
+  const strings = (value) => Array.isArray(value) && value.length > 0 && value.every((v) => typeof v === 'string');
+  if (raw.pc?.command !== undefined && !strings(raw.pc.command)) {
+    throw new UserError(`${file}: "pc.command" is a list: the program and its arguments, up to vitest`);
+  }
+  if (raw.pc?.files !== undefined && !(Array.isArray(raw.pc.files) && raw.pc.files.every((v) => typeof v === 'string'))) {
+    throw new UserError(`${file}: "pc.files" is a list of patterns`);
+  }
 
   if (typeof raw.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw.name)) {
     throw new UserError(`${file}: "name" is needed: letters, digits, ".", "_" and "-" (it names the folder on the console)`);
@@ -86,6 +95,13 @@ export function loadConfig(file) {
     threads: Number.isInteger(raw.threads) && raw.threads > 0 ? raw.threads : 4,
     timeoutSeconds: raw.timeoutSeconds > 0 ? raw.timeoutSeconds : 900,
     env: raw.env ?? {},
+    pc: {
+      files: raw.pc?.files ?? [],
+      retryFailed: raw.pc?.retryFailed === true,
+      command: raw.pc?.command ?? null,
+      threads: Number.isInteger(raw.pc?.threads) && raw.pc.threads > 0 ? raw.pc.threads : 2,
+    },
+    fastMemoryNs: raw.fastMemoryNs > 0 ? raw.fastMemoryNs : 400,
     console: {
       node: raw.console?.node ?? '/data/ps5-node/node',
       workDir: (raw.console?.workDir ?? '/data/ps5-node/work').replace(/\/$/, ''),

@@ -10,17 +10,34 @@ import { replaceAll, UserError } from './util.mjs';
 
 const UNAVAILABLE = 3;
 
-/** Runs a program with a time limit; collects or streams its output. */
-function runProcess(command, args, { timeoutMs, onOutput, env, cwd, mergeStderr = false } = {}) {
-  return new Promise((resolve) => {
-    const child = spawn(command, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+/**
+ * Runs a program with a time limit; collects or streams its output. With
+ * `group`, the programs it starts end with it, also when this process
+ * exits. The promise has a `stop()`.
+ */
+export function runProcess(command, args, { timeoutMs, onOutput, env, cwd, mergeStderr = false, group = false } = {}) {
+  let kill = () => {};
+  const promise = new Promise((resolve) => {
+    const child = spawn(command, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: group });
+    kill = () => {
+      try {
+        if (group && child.pid) process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch {
+        // Already gone.
+      }
+    };
+    if (group) {
+      process.once('exit', kill);
+      child.on('close', () => process.removeListener('exit', kill));
+    }
     let stdout = '';
     let stderr = '';
     let killed = false;
     const timer = timeoutMs
       ? setTimeout(() => {
           killed = true;
-          child.kill('SIGKILL');
+          kill();
         }, timeoutMs)
       : null;
     child.stdout.on('data', (chunk) => {
@@ -40,6 +57,8 @@ function runProcess(command, args, { timeoutMs, onOutput, env, cwd, mergeStderr 
       resolve({ code: code ?? -1, signal, stdout, stderr, killed });
     });
   });
+  promise.stop = () => kill();
+  return promise;
 }
 
 /** Reads NAME=value lines; enough for the one setting looked up here. */
