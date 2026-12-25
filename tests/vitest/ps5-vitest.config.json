@@ -1,0 +1,4 @@
+{
+  "name": "ps5-vitest-demo",
+  "files": ["src", "test", "package.json", "vitest.config.ts"]
+}

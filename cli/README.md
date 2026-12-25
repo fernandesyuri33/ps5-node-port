@@ -1,0 +1,212 @@
+# ps5-vitest
+
+One command that runs a TypeScript project's [vitest](https://vitest.dev) tests on a PlayStation 5 instead of on your PC.
+
+```
+$ ps5-vitest
+[ps5-vitest] files: 418 needed, 1 sent, 0 removed (0.3 s)
+
+ RUN  v4.1.0 /home/me/my-project
+
+ ✓ test/math.test.ts (6 tests) 19ms
+ ✓ test/text.test.ts (3 tests) 9ms
+
+ Test Files  2 passed (2)
+      Tests  9 passed (9)
+
+[ps5-vitest] the console: test files 2 passed, 0 failed, 0 skipped; tests 9 passed, 0 failed (run 2.7 s, whole command 3.1 s)
+[ps5-vitest] results: /home/me/.cache/ps5-vitest/my-project/results.json
+```
+
+It sends the console only the files that changed since the last run, starts vitest there with the Node port of this repository, shows the output as it comes, with your PC's paths in it, and brings vitest's JSON results back. The exit code says what happened, so a script or a coding agent can use it in place of `vitest run`.
+
+## What You Need
+
+- A PlayStation 5 that already runs unsigned code, with the [ps5-worker](https://github.com/fernandesyuri33/ps5-worker) daemon (0.8.0 or later) running on it.
+- The Node binary of this repository on the console, at `/data/ps5-node/node` (see the [repository README](../README.md) for how it is built and sent).
+- On the PC: Linux or macOS, Node 20 or later, `npm`, `python3`, and a checkout of ps5-worker. The variable `PS5_WORKER` names that checkout; its client finds the console's address in `PS5_HOST` or in the checkout's `.env`.
+- A project that uses vitest with vite 8 or later. Older vite bundles with native programs (esbuild, rollup) that the console cannot load; vite 8 uses rolldown, which has a WebAssembly build.
+
+The tool has no npm dependencies of its own.
+
+## Start
+
+From a checkout of this repository:
+
+```
+export PS5_WORKER=~/src/ps5-worker
+cd ~/src/my-project
+node ~/src/ps5-node-port/cli/bin/ps5-vitest.mjs init      # writes ps5-vitest.config.json
+node ~/src/ps5-node-port/cli/bin/ps5-vitest.mjs doctor    # checks the PC, the project and the console
+node ~/src/ps5-node-port/cli/bin/ps5-vitest.mjs           # runs the tests on the console
+```
+
+Or add it to the project, so that `npx ps5-vitest` and a `package.json` script work:
+
+```
+npm install --save-dev /path/to/ps5-node-port
+```
+
+`init` writes the smallest configuration that can work:
+
+```json
+{
+  "name": "my-project",
+  "files": ["src", "test", "package.json", "tsconfig.json", "vitest.config.ts"]
+}
+```
+
+`files` has to list everything the tests read: sources, tests, fixtures, `tsconfig` files (the bundler reads them), the vitest config. Nothing else of the project goes to the console.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `ps5-vitest [run] [options] [vitest arguments]` | Sends what changed, runs the tests, brings the results back |
+| `ps5-vitest sync` | Only brings the console up to date |
+| `ps5-vitest doctor` | Checks the PC, the project and the console, and says what is missing |
+| `ps5-vitest init` | Writes a starting `ps5-vitest.config.json` in the current directory |
+| `ps5-vitest pause [reason]` | Keeps every run on this PC off the console until `resume`; runs end at once with exit code 3 |
+| `ps5-vitest resume` | Lets runs use the console again |
+
+| Option | Meaning |
+| --- | --- |
+| `-c, --config <file>` | The configuration to use. Default: the nearest `ps5-vitest.config.json` going up from the current directory |
+| `--threads <n>` | Test threads on the console. Default: `threads` of the configuration, or 4 |
+| `--timeout <seconds>` | Limit for the test run. Default: `timeoutSeconds`, or 900 |
+| `--json <file>` | Where to write vitest's JSON results, with the PC's paths. Default: a file in the cache directory, named at the end of the run |
+| `--local` | Run in a directory of this PC instead of the console, with the same files and settings. Tells a failure of the console from a failure of the setup |
+| `--no-sync` | Run with what the console already has |
+| `--dry-run` | Show how many files would be sent and which packages; change nothing |
+| `--wait <seconds>` | How long to wait for another `ps5-vitest` run on this PC to finish. Default: 1800 |
+| `--verbose` | With `--dry-run`: name the files |
+
+Anything else goes to vitest as it is: `ps5-vitest src/orders`, `ps5-vitest -t "rounds half up"`, `ps5-vitest --testTimeout=20000 --bail=1`. A path of the PC in an argument is turned into the path on the console.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | All tests passed |
+| 1 | Tests failed |
+| 2 | Wrong usage or configuration |
+| 3 | The console is unavailable: off, no daemon, no Node binary, `PS5_WORKER` not set, paused with `ps5-vitest pause`, or busy with another run for longer than `--wait` |
+| 4 | The run itself failed or hit its time limit |
+
+A caller that wants to fall back to the PC does it on 3: `ps5-vitest "$@"; [ $? -eq 3 ] && vitest run "$@"`.
+
+## Configuration
+
+`ps5-vitest.config.json` takes comments and trailing commas.
+
+| Setting | Meaning |
+| --- | --- |
+| `name` | Names the directory on the console (`/data/ps5-node/work/<name>`) and the cache directory on the PC. Letters, digits, `.`, `_`, `-`. Two projects must not share a name |
+| `root` | The project's root, relative to this file. Default: the directory of this file. Lets the configuration live outside the project |
+| `files` | Files and directories to send, relative to `root` |
+| `exclude` | Patterns left out of `files`: `**` crosses directories, `*` does not, a pattern without `/` matches at any depth |
+| `defaultExclude` | `false` turns off the built-in list: `node_modules`, `.git`, `dist`, `coverage`, `tmp`, `.nx`, `.vite`, `.turbo`, `.cache`, `.DS_Store` |
+| `vitest.root` | The directory vitest runs in, relative to `root`. Default: `.` |
+| `vitest.config` | A vitest config of the project to use as it is. Default: `vitest.config.*` in `vitest.root`, when none of the next three settings is given |
+| `vitest.aliasesFrom` | A `tsconfig` file whose `compilerOptions.paths` become aliases |
+| `vitest.aliases` | More aliases: `{ "@scope/lib": "libs/lib/src/index.ts" }`, targets relative to `root` |
+| `vitest.test` | vitest's `test` settings for the generated config: `include`, `exclude` (added to vitest's defaults), `globals`, `environment`, `setupFiles`, `env` |
+| `vitest.args` | vitest arguments added to every run, for instance `["--testTimeout=20000"]` |
+| `dependencies.add` | Packages to send that the scan does not find |
+| `dependencies.skip` | Packages not to send |
+| `dependencies.keepTypes` | `true` also sends type declarations, source maps and READMEs of the packages. Default: left out |
+| `threads` | Test threads on the console. Default: 4. More than 5 did not help in what was measured |
+| `timeoutSeconds` | Limit for the test run. Default: 900 |
+| `env` | Environment variables for the run |
+| `console.node`, `console.workDir` | Where the Node binary and the work directories are on the console. Defaults: `/data/ps5-node/node`, `/data/ps5-node/work` |
+
+### Two Ways To Give vitest Its Config
+
+**The project's own config.** With nothing under `vitest` in the configuration, the project's `vitest.config.*` is used as it is. This is the simple case, and it works when the config and its plugins are plain JavaScript.
+
+**A generated config.** When the project's config cannot load on the console, the tool writes one. This is the case of a monorepo whose config uses a plugin with a native part (Nx's, for instance) to turn the `paths` of a `tsconfig` into aliases. Give `vitest.aliasesFrom`, `vitest.aliases` or `vitest.test`, and the generated config carries the aliases written out and the `test` settings, and no plugin:
+
+```jsonc
+{
+  "name": "app-unit",
+  "root": "../..",                                   // the monorepo's root
+  "files": ["apps/app", "libs/lib-a", "libs/lib-b", "tsconfig.base.json"],
+  "vitest": {
+    "root": "apps/app",
+    "aliasesFrom": "tsconfig.base.json",             // "@scope/lib-a" -> libs/lib-a/src/index.ts
+    "test": {
+      "globals": true,
+      "environment": "node",
+      "include": ["{src,tests}/**/*.{test,spec}.{ts,tsx}"],
+      "exclude": ["**/*.integration.test.ts"]
+    }
+  },
+  "threads": 5
+}
+```
+
+Packages of the workspace that the project reaches through links in `node_modules` need this too: the console's disk has no symbolic links, so their folders go in `files` and each gets an alias. The tool names the ones it finds.
+
+## How It Works
+
+**Packages.** The console cannot run `npm`, and a `node_modules` made by pnpm is all symbolic links. So the tool builds its own, on the PC, in `~/.cache/ps5-vitest/<name>/deps`:
+
+1. It reads the files in `files` for the packages they import, and takes the `dependencies` of every `package.json` among them. Type-only imports are skipped. Each package gets the version the project has installed.
+2. It installs those with `npm`, flat, together with vitest, vite and rolldown at the project's versions.
+3. It swaps rolldown's native part for its WebAssembly build, removes every other native part and says which packages lost one, and lets `PS5_WASM_MAX_PAGES` lower the bundler's memory ceiling (stock: 4 GiB reserved at once, more than the console gives).
+4. It runs a one-line TypeScript test with the result on the PC. If that fails, it stops there.
+
+This is repeated only when the list of packages or a version changes. Type declarations, source maps and READMEs are left out of what is sent: they are about half of the files, nothing reads them in a test run, and creating a file on the console's disk takes 7 to 9 ms.
+
+**Files.** The tool keeps a record of what it sent (`.ps5-vitest/state.json` on the console: path and hash of each file) and compares it with the project on every run. A few changed files go one upload each. Many go as one `.tar.gz`, unpacked on the console by a script that also removes the files that are gone from the project. It removes only files it sent itself, so what the tests write on the console stays.
+
+**The run.** vitest is started on the console with `--pool=threads` (the console starts no child processes), one thread for the bundler, and a preload that gives `os.tmpdir()` a directory that exists (the console has no `/tmp`, and Node there ignores `TMPDIR`). The output is passed on with the console's paths replaced by the PC's; the console's address is never printed.
+
+**One run at a time.** A lock file in the cache directory makes a second `ps5-vitest` on the same PC wait for the first. Two test runs on the console at once make both slow.
+
+**A pause for the console's owner.** The console is also somebody's console. `ps5-vitest pause` writes a file in the cache directory, and until `ps5-vitest resume` removes it, every run on this PC ends with exit code 3 before the console is asked anything. Scripts and agents that fall back to the PC on 3 need no change. `--local` runs are not affected.
+
+## What Was Measured
+
+On one console (firmware 14.10, ps5-worker 0.8.0, Node 24.11.1 of this repository), on 2026-12-25, with another homebrew application open behind the home screen, which is the console's fast state (see Limits). CPU at 51 to 52 °C throughout. Each figure is one run.
+
+**A small project** ([`tests/vitest`](../tests/vitest): 9 test files, 51 tests; vitest 4.1.0, vite 8.4.6, rolldown 1.6.0; 418 files with its packages):
+
+| Run | Files sent | Whole command |
+| --- | --- | --- |
+| First | 418, as one archive, in 6.0 s | 8.8 s |
+| Nothing changed | 0 | 2.8 to 2.9 s |
+| After an edit, in a copy of the project | 2, one upload each, in 0.4 s | 3.7 s |
+
+**The unit tests of an application of a private pnpm + Nx monorepo** (1,004 test files, 9,501 tests; generated config with the aliases of the monorepo's `tsconfig`; 5 threads; 11,341 files with its packages, a 28.9 MiB archive):
+
+| Run | Where | Files sent | vitest's time | Whole command | Test files passed |
+| --- | --- | --- | --- | --- | --- |
+| First | Console | 11,341 in 103 s | 231 s | 337 s | 894 of 909 |
+| Same files and settings, `--local` | PC | (copied) | 92 s | 98 s | 899 of 909 |
+| One folder (2 test files), nothing changed | Console | 0 | 1.0 s | 3.0 s | 2 of 2 |
+
+95 of the 1,004 files skip themselves without a database, in both places. The 10 files that fail on the PC fail on the console too. The 5 that fail only on the console: three start a `node` child process, one reaches a database on `localhost` that exists only on the PC, one rewrites a file several hundred times inside a 5 s limit. The pass counts on the console are the ones the same suite gave when it was copied and started by hand ([`tests/app`](../tests/app/README.md)).
+
+Also checked: exit code 3 when the daemon does not answer and when `PS5_WORKER` is not set (0.3 s to say so); a second run started while the first was on the console waited for it and then ran.
+
+Not measured: the console's slow state through this tool (by hand, the same kind of suite took five to eight times the PC's time), a project with `jsdom`, more than one console, stopping a run half-way.
+
+## Limits
+
+- **No child processes.** A test that starts a program (`child_process`, vitest's `forks` pool) fails on the console with `ENOSYS`.
+- **No native add-ons.** A package with a `.node` file loses it. If the package has no fallback in JavaScript or WebAssembly, code that needs it fails.
+- **No symbolic links** on the console's disk. Links to files are sent as the file; links to directories are left out and counted.
+- **Only what `files` lists exists there.** A test that reads a file outside the list fails on the console and passes on the PC. `--local` shows it without the console: it runs from a copy that has only the listed files.
+- **Packages loaded by a name the scan cannot see** (a name built at run time) are missing unless a `package.json` in `files` lists them or `dependencies.add` does.
+- **Indirect packages can differ in version** from the project's lock file: `npm` picks them again. The packages the project names are pinned.
+- **Tests with a time limit that involves the disk** can need a higher `--testTimeout`: writing files on the console is several times slower than on a PC.
+- **Speed depends on the console's state.** With nothing open on it, memory is slow and a test run takes five to eight times a PC's time; with an application open behind the home screen, about twice.
+- **Stopping the command (Ctrl-C)** closes the connection to the daemon, and the daemon ends a job whose client went away. That is how ps5-worker is written; it was not tried with this tool.
+- **Not tried:** browser-like environments (`jsdom`, `happy-dom`; the tool sends the package when it sees one named), coverage, watch mode (the tool always runs once), vite before 8, Windows.
+
+## The Tool's Own Tests
+
+```
+npm test
+```
+
+runs on a PC, with no console: the pieces one by one, and the sync against a directory that stands in for the console.

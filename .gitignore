@@ -3,3 +3,4 @@ kit/lib/
 *.o
 __pycache__/
 kit/third_party/
+node_modules/

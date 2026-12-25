@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: MIT
+//
+// start.cjs <vitest entry> <results file> <vitest arguments ...>
+//
+// Runs on the console (or wherever the tests run), as the main script of
+// the Node process that becomes vitest. Before handing over it gives
+// os.tmpdir() a directory that exists (see tmpdir-preload.cjs), empties
+// that directory, and removes the results of the run before, so a
+// results file found afterwards is this run's.
+"use strict";
+
+const fs = require("node:fs");
+const os = require("node:os");
+const { pathToFileURL } = require("node:url");
+
+require("./tmpdir-preload.cjs");
+
+const [entry, results] = process.argv.splice(2, 2);
+if (!entry || !results) {
+  console.error("usage: start.cjs <vitest entry> <results file> <vitest arguments ...>");
+  process.exit(2);
+}
+fs.rmSync(results, { force: true });
+if (process.env.PS5_TMPDIR) {
+  for (const name of fs.readdirSync(os.tmpdir())) {
+    fs.rmSync(os.tmpdir() + "/" + name, { recursive: true, force: true });
+  }
+}
+
+import(pathToFileURL(entry).href).catch((err) => {
+  console.error(err);
+  process.exit(70);
+});

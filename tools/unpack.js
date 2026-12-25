@@ -14,6 +14,8 @@
 // the destination stops the run.
 //
 // Prints one line of JSON with what was done and how long it took.
+// Another script can use it too: require("./unpack.js").unpack(archive,
+// destination, callback).
 // Exit code: 0 done, 1 bad archive or unsafe path, 2 bad usage.
 "use strict";
 
@@ -69,12 +71,11 @@ function paxRecords(data) {
   return records;
 }
 
-function main() {
-  const [archive, destArg] = process.argv.slice(2);
-  if (!archive || !destArg || process.argv.length !== 4) {
-    console.error("usage: unpack.js <archive.tar | archive.tar.gz> <destination directory>");
-    process.exit(2);
-  }
+/**
+ * Unpacks `archive` into `destArg` and calls `onDone` with the counts.
+ * A bad archive or an unsafe path ends the process with code 1.
+ */
+function unpack(archive, destArg, onDone) {
   const dest = path.resolve(destArg);
   const started = process.hrtime.bigint();
   const done = { files: 0, directories: 0, bytes: 0, hardLinksCopied: 0, skipped: 0, skippedNames: [] };
@@ -241,14 +242,12 @@ function main() {
   function finish() {
     if (mode !== "end" && !(mode === "header" && carried === 0)) fail("the archive ends in the middle of an entry");
     const ms = Number((process.hrtime.bigint() - started) / 1000000n);
-    console.log(
-      JSON.stringify({
-        ...done,
-        ms,
-        files_per_second: ms > 0 ? Math.round((done.files * 1000) / ms) : null,
-        mib_per_second: ms > 0 ? Math.round((done.bytes / 1048576 / ms) * 10000) / 10 : null,
-      }),
-    );
+    onDone({
+      ...done,
+      ms,
+      files_per_second: ms > 0 ? Math.round((done.files * 1000) / ms) : null,
+      mib_per_second: ms > 0 ? Math.round((done.bytes / 1048576 / ms) * 10000) / 10 : null,
+    });
   }
 
   const input = fs.createReadStream(archive, { highWaterMark: 1 << 20 });
@@ -268,4 +267,14 @@ function main() {
   source.on("end", finish);
 }
 
-main();
+function main() {
+  const [archive, destArg] = process.argv.slice(2);
+  if (!archive || !destArg || process.argv.length !== 4) {
+    console.error("usage: unpack.js <archive.tar | archive.tar.gz> <destination directory>");
+    process.exit(2);
+  }
+  unpack(archive, destArg, (done) => console.log(JSON.stringify(done)));
+}
+
+if (require.main === module) main();
+module.exports = { unpack };

@@ -11,9 +11,14 @@ checks of a first tour (files, streams, zlib, TCP and HTTP on loopback,
 a second one (hashes, ciphers, signatures, WebCrypto, `Intl`, TLS, and
 an HTTPS request to the internet). It runs from a copy stored on the
 console, each job with its own arguments, and the TypeScript 5.9
-compiler runs on it. vitest runs a small TypeScript package's tests on
-it in one, two or four test threads. It is not a usable Node yet: it
-cannot start other programs, and no project of real size has run on it.
+compiler runs on it. vitest runs on it the unit tests of a whole
+application of a real workspace (909 test files, 9,400 tests; 894 files
+pass, 897 on a PC) in about twice the PC's time when the console is in
+its faster state (2026-12-25). One command, `ps5-vitest` (`cli/`), sends
+a project's changed files, runs its tests there and brings the results
+back. It is not a usable Node yet: it cannot
+start other programs, and it does not read `TMPDIR` or `NODE_OPTIONS`
+(see the open questions).
 
 It is the companion of [ps5-worker](https://github.com/fernandesyuri33/ps5-worker),
 which runs jobs on the console for agents on a PC and holds the probes
@@ -33,6 +38,8 @@ phase 7 of `ROADMAP.md` there).
 | `tests/node/` | Two tours of Node on the console (the basics; crypto, `Intl` and HTTPS), their results, how a Node payload gets its arguments, and what was measured about worker threads, memory, files and TypeScript |
 | `tests/vitest/` | A small TypeScript package with 51 vitest tests, the script that prepares its `node_modules` for the console, and what happened when it ran there |
 | `tests/workspace/` | Two libraries of a real workspace under vitest (341 tests): the timings against a PC, what had to change around them, and two preloads that show why a run stops printing |
+| `tests/app/` | A whole application of the same workspace under vitest (909 test files): the timings against a PC, what fails only on the console and why, an example config, and the preload it needed (now `cli/console/tmpdir-preload.cjs`) |
+| `cli/` | `ps5-vitest`: one command that sends the console the files of a TypeScript project that changed, runs its vitest tests there and brings the results back. For any project with vitest and vite 8 or later. See `cli/README.md` |
 | `tools/` | `unpack.js` unpacks a `.tar` or `.tar.gz` with Node alone, which is how a whole directory gets to the console; `tree-hash.js` says whether it arrived whole |
 
 ## What was measured on the console
@@ -206,11 +213,23 @@ Things learned on the way, so nobody has to learn them twice:
 
 ## Open questions
 
-- A project of real size: a 51-test demo and two libraries of a real
-  workspace (21 test files, 341 tests, `tests/workspace/README.md`) have
-  run, the second in 4.1 to 4.7 s against 1.0 s on the PC. An
-  application with a thousand test files, a database or a browser-like
-  environment has not.
+- A project of real size, beyond unit tests. A 51-test demo, two
+  libraries of a real workspace (`tests/workspace/README.md`) and one
+  whole application of it have run: 909 test files in about 3 min 48 s
+  with an application open on the console, against 1 min 52 s on the
+  PC; 894 files pass there and 897 on the PC (`tests/app/README.md`).
+  Tests that need a database or a browser-like environment, and type
+  checking, have not been tried. `ps5-vitest` (`cli/README.md`) now
+  does the sending and the running in one command: the same application
+  gave the same pass counts through it, and a run of one folder with
+  nothing changed took 3.0 s.
+- Node does not trust the environment on the console. A payload runs
+  with a real user id of 1 and an effective one of 0, which Node takes
+  for a set-uid program, so `TMPDIR`, `NODE_OPTIONS` and the home
+  directory are ignored, and `os.tmpdir()` answers `/tmp`, which the
+  console does not have. To fix in the Node patch
+  (`src/node_credentials.cc`); until then
+  `cli/console/tmpdir-preload.cjs`.
 - What four threads still lose: they do 1.4 to 1.9 times the work of
   one. The kit's lock is part of it.
 - What exactly the console charges for a mapping that stands alone, and

@@ -1,0 +1,23 @@
+{
+  "name": "ps5-vitest",
+  "version": "0.1.0",
+  "description": "Run a TypeScript project's vitest tests on a PlayStation 5 that runs the Node port of this repository",
+  "license": "MIT",
+  "private": true,
+  "bin": {
+    "ps5-vitest": "cli/bin/ps5-vitest.mjs"
+  },
+  "files": [
+    "cli/bin",
+    "cli/lib",
+    "cli/console",
+    "cli/README.md",
+    "tools/unpack.js"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test \"cli/test/*.test.mjs\""
+  }
+}
