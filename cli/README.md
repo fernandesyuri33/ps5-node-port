@@ -97,7 +97,7 @@ The command, when given, comes first, before the options. Anything else goes to 
 | 3 | The console is unavailable: off, no daemon, no Node binary, `PS5_WORKER` not set, paused with `ps5-vitest pause`, busy with another run for longer than `--wait`, or slow with `--if-fast` |
 | 4 | The run itself failed, hit its time limit, or stopped making progress twice |
 
-A caller that wants to fall back to the PC does it on 3: `ps5-vitest "$@"; [ $? -eq 3 ] && vitest run "$@"`.
+A caller that wants to fall back to the PC does it on 3: `ps5-vitest "$@"; [ $? -eq 3 ] && vitest run "$@"`. Or the tool does it: see `pc.whenAway` below.
 
 ### A Short Answer
 
@@ -147,7 +147,8 @@ It is made from vitest's JSON results by fixed rules: each failed test with its 
 | `pc.files` | Patterns, relative to `root`, of test files that run on the PC (see below) |
 | `pc.retryFailed` | `true` runs a test file that failed on the console again on the PC, whose answer counts. Default: `false` |
 | `pc.command` | The program and its first arguments, up to vitest, for the files on the PC; started in `vitest.root`. Default: the project's vitest with this Node |
-| `pc.threads` | Test workers on the PC. Default: 2 |
+| `pc.threads` | Test workers on the PC, for `pc.files` and second tries. Default: 2 |
+| `pc.whenAway` | `true`: when the console is unavailable, the whole run happens on the PC instead of ending with exit code 3 (see below) |
 | `fastMemoryNs` | The limit `--if-fast` uses, in nanoseconds per memory read. Default: 400 (measured: about 160 fast, 580 slow) |
 | `console.node`, `console.workDir` | Where the Node binary and the work directories are on the console. Defaults: `/data/ps5-node/node`, `/data/ps5-node/work` |
 | `console.appThreads` | Test threads when the run goes to the application. Default: 8 |
@@ -196,6 +197,16 @@ A large suite has a few files the console cannot run: one starts a program, one 
 
 The exit code is 0 only when every file passed, on one side or the other. The JSON results hold both.
 
+### When the Console Is Off
+
+A console is not always on. With `"pc": { "whenAway": true }` the caller does not have to care: whatever would end with exit code 3 (off, paused, busy for too long, slow with `--if-fast`, turned off in the middle of a run) runs on the PC instead, all of it, and the exit code, the summary and the JSON results are those of that run. The output says that it ran on the PC, and why.
+
+That run happens in the project itself, started by `pc.command`, with the filters and options of the command line, the patterns of `vitest.test.exclude` left out, and as many test workers as the project's own vitest config sets. When `pc.command` first waits in a queue of the project, `--wait` is added to the time limit for it. Exit code 4 stays what it is: a run that broke on the console is something to look at. `sync` and `--dry-run` never fall back.
+
+Trying costs next to nothing, so nothing is remembered and nobody has to say that the console is back: a console in rest mode refuses the connection at once, and one that does not answer at all is given up after 2.5 s.
+
+A console that was restarted has lost the daemon. When its ELF loader is open (port 9021, or `PS5_PORT`), both tools send `daemon/daemon.elf` of the ps5-worker checkout and go on, as ps5-worker's MCP server does. `PS5_AUTO_DEPLOY=0` turns that off. Unlocking the console and opening the application stay with its owner.
+
 ## The Application
 
 A payload started by the daemon gets part of the console: about 1.3 GB of real memory while an application is open, and a memory speed that depends on whether one is. ps5-worker also has an application of its own, "PS5 Worker", which runs the same Node with an application's share of the console. Its source, and how to build and install it, are in [`app/`](https://github.com/fernandesyuri33/ps5-worker/tree/main/app) of that repository.
@@ -225,7 +236,13 @@ A list for `-c`, which can live outside the project:
 { "root": "../my-project", "projects": ["apps/app/tsconfig.json", "libs/lib-a/tsconfig.json"] }
 ```
 
-`args` (more `tsc` options for every project) and `threads` are optional in it.
+`args` (more `tsc` options for every project), `threads` and `pc` are optional in it. `pc` says what happens when the console is unavailable:
+
+```json
+"pc": { "whenAway": true, "command": ["npm", "run", "typecheck"], "threads": 3 }
+```
+
+With `whenAway` the check runs on the PC instead of ending with exit code 3. `command`, started in `root`, is the project's own way to check the whole list, which may keep a cache; its exit code 0 is a pass and any other is a failure. Without it, for a part of the list (`-p`), and with extra `tsc` options, the tool checks the projects itself as `--local` does, `threads` at a time (default: 3).
 
 | Option | Meaning |
 | --- | --- |
@@ -301,7 +318,7 @@ On one console (firmware 14.10, ps5-worker 0.8.0, Node 24.11.1 of this repositor
 
 The 10 files on the PC took 21 s, while the console was still running. Seven of them start a program, one needs the linter's setup of the whole repository, one a database, one a faster disk; the other failures of the table above went away when the files they read were listed in `files` and a variable was set.
 
-Also checked: exit code 3 when the daemon does not answer and when `PS5_WORKER` is not set (0.3 s to say so); a second run started while the first was on the console waited for it and then ran.
+Also checked: exit code 3 when the console is off (0.2 s when it refuses the connection, 2.6 s when nothing answers) and when `PS5_WORKER` is not set; a second run started while the first was on the console waited for it and then ran.
 
 The watch for runs that stop was tried on the console with a test that blocks its thread for good on the first try: ended after 25 s without progress (the test was allowed 25 s, `stallSeconds` was 12), started again, finished in 3.0 s, 36 s for the whole command. The longest time without progress in a normal run of 303 test files was 3.2 s.
 
@@ -316,7 +333,9 @@ The watch for runs that stop was tried on the console with a test that blocks it
 
 In a small project with two planted errors `ps5-tsc` printed exactly what `tsc` prints, on the console and with `--local`. Not measured: hours of use in a row, and what happens to a run when a game is opened in the middle of it.
 
-Not measured: the console's slow state through this tool (by hand, the same kind of suite took five to eight times the PC's time), a project with `jsdom`, more than one console.
+With the console off and `pc.whenAway`, the same suite ran on the PC in 136 s and 794 s of processor time: 1,015 files, the same 918 passed and one failed, for a real reason.
+
+Not tried on a console yet, only against servers on the PC that stand in for it: sending a missing daemon, and a console that goes away in the middle of a run. Not measured: the console's slow state through this tool (by hand, the same kind of suite took five to eight times the PC's time), a project with `jsdom`, more than one console.
 
 ## Limits
 
@@ -338,4 +357,4 @@ Not measured: the console's slow state through this tool (by hand, the same kind
 npm test
 ```
 
-runs on a PC, with no console: the pieces one by one, and the sync against a directory that stands in for the console.
+runs on a PC, with no console: the pieces one by one, the sync against a directory that stands in for the console, and a console that is off or goes away against small servers.

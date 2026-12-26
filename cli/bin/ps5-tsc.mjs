@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // ps5-tsc: check a project's types on a PlayStation 5.
 import path from 'node:path';
-import { loadList, typecheck } from '../lib/typecheck.mjs';
+import { loadList, typecheckAnywhere } from '../lib/typecheck.mjs';
 import { seconds, UserError } from '../lib/util.mjs';
 
 const HELP = `ps5-tsc: check a project's types on a PlayStation 5
@@ -29,7 +29,8 @@ Environment
 
 Exit code
   0 no errors     1 type errors     2 wrong usage
-  3 console unavailable (off, paused, or the application is not open)
+  3 console unavailable (off, paused, or the application is not open); with
+    "pc.whenAway" in the list the check runs on this PC instead
   4 the run itself failed or hit its time limit
 `;
 
@@ -75,7 +76,10 @@ async function main() {
   const projects = options.projects.length ? options.projects : list.projects;
   if (projects.length === 0) throw new UserError('no project given: -p <tsconfig>, or -c <list.json>');
   const started = Date.now();
-  const { exitCode, checks } = await typecheck({
+  const { exitCode, checks } = await typecheckAnywhere({
+    pc: list.pc,
+    whole: options.projects.length === 0,
+    onOutput: (chunk) => process.stdout.write(chunk),
     projects,
     cwd: list.root,
     args: [...list.args, ...options.args],
@@ -89,7 +93,8 @@ async function main() {
   });
   for (const check of checks) if (check.output) process.stdout.write(check.output);
   const failed = checks.filter((c) => c.code !== 0);
-  log(`${exitCode === 0 ? 'PASSED' : exitCode === 1 ? 'FAILED' : 'INCOMPLETE'}: ${checks.length - failed.length} of ${checks.length} projects without errors (whole command ${seconds(Date.now() - started)})${failed.length ? `; not: ${failed.map((c) => c.label).join(', ')}` : ''}`);
+  const counted = checks.length ? `${checks.length - failed.length} of ${checks.length} projects without errors` : 'the project\'s own check on this PC';
+  log(`${exitCode === 0 ? 'PASSED' : exitCode === 1 ? 'FAILED' : 'INCOMPLETE'}: ${counted} (whole command ${seconds(Date.now() - started)})${failed.length ? `; not: ${failed.map((c) => c.label).join(', ')}` : ''}`);
   return exitCode;
 }
 

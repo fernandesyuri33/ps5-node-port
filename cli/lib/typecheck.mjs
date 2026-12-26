@@ -12,7 +12,7 @@ import { collectPackages, collectSources, findRoot, makePack } from './collect.m
 import { cacheDirFor } from './config.mjs';
 import { acquireLock } from './lock.mjs';
 import { describePause, readPause } from './pause.mjs';
-import { ConsoleTransport, LocalTransport } from './transport.mjs';
+import { ConsoleTransport, LocalTransport, runProcess } from './transport.mjs';
 import { hashBytes, hashText, parseJsonc, seconds, UserError } from './util.mjs';
 
 const CHECKER = fileURLToPath(new URL('../console/check.cjs', import.meta.url));
@@ -36,11 +36,15 @@ export function loadList(file) {
   } catch (error) {
     throw new UserError(`${file}: ${error.message}`);
   }
-  for (const key of Object.keys(raw)) if (!['root', 'projects', 'args', 'threads', '$schema'].includes(key)) throw new UserError(`${file}: unknown setting "${key}"`);
+  for (const key of Object.keys(raw)) if (!['root', 'projects', 'args', 'threads', 'pc', '$schema'].includes(key)) throw new UserError(`${file}: unknown setting "${key}"`);
   const strings = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
   if (!strings(raw.projects) || raw.projects.length === 0) throw new UserError(`${file}: "projects" is a list of tsconfig files`);
   if (raw.args !== undefined && !strings(raw.args)) throw new UserError(`${file}: "args" is a list of tsc options`);
-  return { root: path.resolve(path.dirname(file), raw.root ?? '.'), projects: raw.projects, args: raw.args ?? [], threads: raw.threads };
+  const pc = raw.pc ?? {};
+  for (const key of Object.keys(pc)) if (!['whenAway', 'command', 'threads'].includes(key)) throw new UserError(`${file} pc: unknown setting "${key}"`);
+  if (pc.whenAway !== undefined && typeof pc.whenAway !== 'boolean') throw new UserError(`${file}: "pc.whenAway" is true or false`);
+  if (pc.command !== undefined && !(strings(pc.command) && pc.command.length)) throw new UserError(`${file}: "pc.command" is a list: the program and its arguments`);
+  return { root: path.resolve(path.dirname(file), raw.root ?? '.'), projects: raw.projects, args: raw.args ?? [], threads: raw.threads, pc };
 }
 
 function findTypescript(from, root) {
@@ -71,12 +75,13 @@ export async function typecheck({ projects, cwd, args = [], threads = 6, local =
     if (path.relative(root, p.cwd).startsWith('..')) throw new UserError(`${p.label} is outside ${root}`);
   }
   const transport = local ? new LocalTransport() : new ConsoleTransport({ nodePath: '' });
-  await transport.status();
+  await transport.status({ start: true, log });
 
   const name = `tsc-${path.basename(root).replace(/[^A-Za-z0-9._-]/g, '-')}-${hashText(root).slice(0, 8)}`;
   const cache = cacheDirFor(name);
   fs.mkdirSync(cache, { recursive: true });
-  const release = local ? () => {} : await acquireLock(path.join(path.dirname(cache), 'console.lock'), { waitSeconds, log });
+  // A run on the PC takes a line of its own: it has one directory, and is heavy.
+  const release = await acquireLock(path.join(path.dirname(cache), local ? 'local-tsc.lock' : 'console.lock'), { waitSeconds, log });
   try {
     if (!local && !(await transport.findApp())) {
       throw new UserError("ps5-worker's application is not open on the console; without it there is not enough memory for a type check", 3);
@@ -194,4 +199,31 @@ export async function typecheck({ projects, cwd, args = [], threads = 6, local =
   } finally {
     release();
   }
+}
+
+/**
+ * `typecheck`, and with `pc.whenAway` the same on this PC when the console
+ * is not to be had: by `pc.command`, the project's own way to check all of
+ * it (it may keep a cache), or the listed projects a few at a time. The
+ * command stands for the whole list, so it is not used for a part of it
+ * (`whole` false) or with extra options for tsc. `onOutput` takes its output.
+ */
+export async function typecheckAnywhere({ pc = {}, whole = true, onOutput, ...options }) {
+  try {
+    return await typecheck(options);
+  } catch (error) {
+    if (!pc.whenAway || options.local || !(error instanceof UserError) || error.exitCode !== 3) throw error;
+    options.log(`${error.message}; checking on this PC instead`);
+  }
+  if (!pc.command || !whole || options.args?.length) return typecheck({ ...options, local: true, threads: pc.threads ?? 3 });
+  const result = await runProcess(pc.command[0], pc.command.slice(1), {
+    cwd: options.cwd,
+    timeoutMs: (options.timeoutSeconds ?? 600) * 1000,
+    onOutput,
+    mergeStderr: true,
+    group: true,
+  });
+  if (result.killed) options.log(`no end in ${options.timeoutSeconds ?? 600} s; the run was stopped`);
+  else if (result.code < 0) options.log(result.stderr);
+  return { exitCode: result.code === 0 ? 0 : result.killed || result.code < 0 ? 4 : 1, checks: [] };
 }

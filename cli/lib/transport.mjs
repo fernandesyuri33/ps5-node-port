@@ -8,9 +8,11 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { App } from './app.mjs';
 import { cacheDirFor } from './config.mjs';
+import { KNOCK_MS, knock, startDaemon } from './reach.mjs';
 import { replaceAll, UserError } from './util.mjs';
 
 const UNAVAILABLE = 3;
+const DAEMON_PORT = Number(process.env.PS5D_PORT) || 9078;
 
 /**
  * Runs a program with a time limit; collects or streams its output. With
@@ -124,8 +126,35 @@ export class ConsoleTransport {
     return result;
   }
 
-  /** The daemon's status, or a UserError with exit code 3. */
-  async status() {
+  /**
+   * The daemon's status, or a UserError with exit code 3. A console that
+   * is off is known in a moment. With `start`, a daemon that is only
+   * missing is started first (PS5_AUTO_DEPLOY=0 leaves that out).
+   */
+  async status({ start = false, log = () => {} } = {}) {
+    if (this.address) {
+      const port = DAEMON_PORT;
+      let answer = await knock(this.address, port);
+      if (answer === 'refused' && start && process.env.PS5_AUTO_DEPLOY !== '0') {
+        const started = await startDaemon({
+          host: this.address,
+          port,
+          loaderPort: Number(process.env.PS5_PORT) || 9021,
+          elf: process.env.PS5D_ELF || path.join(path.dirname(this.client), 'daemon.elf'),
+          lockFile: path.join(path.dirname(cacheDirFor('x')), 'daemon-start.lock'),
+          log,
+        });
+        if (started) answer = 'open';
+      }
+      if (answer !== 'open') {
+        throw new UserError(
+          answer === 'refused'
+            ? 'the console is off, in rest mode, or not unlocked (nothing listens on it)'
+            : `the console is off or not on the network (no reply in ${KNOCK_MS / 1000} s)`,
+          UNAVAILABLE,
+        );
+      }
+    }
     const result = await this.client_(['status'], { timeoutMs: 20000 });
     if (result.code !== 0) {
       throw new UserError(
@@ -143,7 +172,9 @@ export class ConsoleTransport {
   async upload(local, remote) {
     const size = fs.statSync(local).size;
     const result = await this.client_(['upload', local, remote], { timeoutMs: 60000 + (size / (1 << 20)) * 4000 });
-    if (result.code !== 0) throw new UserError(`upload of ${path.basename(local)} failed: ${result.stderr.trim()}`, 4);
+    if (result.code === 0) return;
+    await this.status(); // A console that went away meanwhile is code 3.
+    throw new UserError(`upload of ${path.basename(local)} failed: ${result.stderr.trim()}`, 4);
   }
 
   /** Returns false when the file is not there. */

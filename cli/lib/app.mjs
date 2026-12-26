@@ -77,6 +77,8 @@ export class App {
     const socket = await this.connect();
     if (!socket) throw new UserError("ps5-worker's application no longer answers on the console", 3);
     return new Promise((resolve, reject) => {
+      // A console that loses its power says nothing: ask now and then.
+      socket.setKeepAlive(true, 10000);
       const decoder = new TextDecoder();
       let held = '';
       let timedOut = false;

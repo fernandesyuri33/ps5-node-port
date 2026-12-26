@@ -67,8 +67,12 @@ export function escapeGlob(text) {
  * Starts vitest in the project for these files. The output is kept, not
  * shown: the console's is on the screen meanwhile. Returns
  * `{ done, stop }`; `done` gives `{ code, timedOut, results, output, ms }`.
+ * Without `files` it is the whole run, in place of the console: the
+ * caller's own filters, as many threads as the project itself uses, and
+ * the output goes to `onOutput` as it comes. `waitSeconds` comes on top of
+ * the time limit: "pc.command" may first stand in a line of the project's.
  */
-export function startOnPc(config, { files, args, timeoutSeconds, resultsFile }) {
+export function startOnPc(config, { files, args, timeoutSeconds, waitSeconds = 0, resultsFile, onOutput }) {
   const cwd = path.join(config.root, config.vitest.root);
   let command = config.pc.command;
   if (!command) {
@@ -76,19 +80,19 @@ export function startOnPc(config, { files, args, timeoutSeconds, resultsFile }) 
     if (!vitest) throw new UserError(`vitest is not installed in the project (looked up from ${cwd})`);
     command = [process.execPath, path.join(vitest.real, 'vitest.mjs')];
   }
-  const { flags } = splitArgs(args);
+  const { filters, flags } = splitArgs(args);
   const own = ['--pool', '--maxWorkers', '--outputFile'];
   const kept = flags.filter(([flag]) => !own.some((o) => flag === o || flag.startsWith(o + '=') || flag.startsWith(o + '.')));
   const all = [
     ...command.slice(1),
     'run',
     '--cache=false', // nothing is written in the project
-    `--maxWorkers=${config.pc.threads}`,
+    ...(files ? [`--maxWorkers=${config.pc.threads}`] : (config.vitest.test?.exclude ?? []).map((p) => `--exclude=${p}`)),
     ...(kept.some(([flag]) => flag.startsWith('--reporter')) ? [] : ['--reporter=default']),
     '--reporter=json',
     `--outputFile.json=${resultsFile}`,
     ...kept.flat(),
-    ...files.map((rel) => path.relative(cwd, path.join(config.root, rel))),
+    ...(files ? files.map((rel) => path.relative(cwd, path.join(config.root, rel))) : filters),
   ];
   fs.rmSync(resultsFile, { force: true });
   const started = Date.now();
@@ -97,8 +101,11 @@ export function startOnPc(config, { files, args, timeoutSeconds, resultsFile }) 
   const child = runProcess(command[0], all, {
     cwd,
     env: { ...process.env, ...(color ? { FORCE_COLOR: '1' } : { NO_COLOR: '1' }) },
-    timeoutMs: timeoutSeconds * 1000,
-    onOutput: (chunk) => (output += chunk),
+    timeoutMs: (timeoutSeconds + waitSeconds) * 1000,
+    onOutput: (chunk) => {
+      output += chunk;
+      onOutput?.(chunk);
+    },
     mergeStderr: true,
     group: true,
   });

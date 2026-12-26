@@ -227,6 +227,62 @@ async function jobEnded(transport, jobsBefore) {
   return false;
 }
 
+/** Exit code 3: the console is off, paused, busy, slow, or was lost on the way. */
+const isAway = (error) => error instanceof UserError && error.exitCode === 3;
+
+/**
+ * Runs the tests on the console; with "pc.whenAway", on this PC when the
+ * console is not to be had, so the caller gets one answer either way.
+ */
+export async function run(config, options) {
+  if (!config.pc.whenAway || options.local || options.dryRun || options.syncOnly) return runThere(config, options);
+  try {
+    return await runThere(config, options);
+  } catch (error) {
+    if (!isAway(error)) throw error;
+    options.log(`${error.message}; running on this PC instead`);
+    return runHere(config, options, error.message);
+  }
+}
+
+/** The whole run on this PC, in the project itself, with its own vitest. */
+async function runHere(config, options, reason) {
+  const { log } = options;
+  const write = options.write ?? ((text) => process.stdout.write(text));
+  const timeoutSeconds = options.timeoutSeconds ?? config.timeoutSeconds;
+  const waitSeconds = options.waitSeconds ?? 1800;
+  const cacheDir = cacheDirFor(config.name);
+  const resultsFile = options.json ? path.resolve(options.json) : path.join(cacheDir, 'results.json');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const outcome = { results: null, notes: [`it ran on this PC: ${reason}`], where: 'this PC' };
+  let unhandled = false;
+  const pc = await startOnPc(config, {
+    args: options.vitestArgs ?? [],
+    timeoutSeconds,
+    waitSeconds,
+    resultsFile: path.join(cacheDir, `results.pc.${process.pid}.json`),
+    onOutput: (chunk) => {
+      if (/caught \d+ unhandled error/.test(String(chunk))) unhandled = true;
+      write(String(chunk));
+    },
+  }).done;
+  if (pc.timedOut || !pc.results) {
+    log(pc.timedOut ? `no end in ${timeoutSeconds + waitSeconds} s on this PC, waiting included; the run was stopped` : `vitest ended with code ${pc.code} on this PC and left no results`);
+    return { ...outcome, exitCode: !pc.timedOut && pc.code === 1 ? 1 : 4 };
+  }
+  fs.mkdirSync(path.dirname(resultsFile), { recursive: true });
+  fs.writeFileSync(resultsFile, JSON.stringify(pc.results));
+  const { files, tests } = countResults(pc.results);
+  const clean = !unhandled && (pc.code === 0 || files.failed > 0);
+  const passed = pc.code === 0;
+  log(
+    `${passed ? 'PASSED' : 'FAILED'} on this PC: test files ${files.passed} passed, ${files.failed} failed, ${files.skipped} skipped; ` +
+      `tests ${tests.passed} passed, ${tests.failed} failed (${seconds(pc.ms)})`,
+  );
+  log(`results: ${resultsFile}`);
+  return { ...outcome, exitCode: passed ? 0 : 1, results: pc.results, clean, resultsFile };
+}
+
 /**
  * Runs the tests. Returns `{ exitCode, results }`; exit codes as in the
  * README: 0 passed, 1 tests failed, 3 console unavailable, 4 the run
@@ -234,7 +290,7 @@ async function jobEnded(transport, jobsBefore) {
  * `notes`, `where` and `resultsFile` (see summary.mjs). `options.write`
  * takes vitest's output; default: standard output.
  */
-export async function run(config, options) {
+async function runThere(config, options) {
   const log = options.log;
   const write = options.write ?? ((text) => process.stdout.write(text));
   const notes = [];
@@ -242,21 +298,21 @@ export async function run(config, options) {
   // Read first: a paused console costs the caller nothing but this.
   const paused = options.local ? null : readPause();
   if (paused && !options.dryRun) throw new UserError(describePause(paused), 3);
-  const planned = plan(config, { local: options.local, log });
-  for (const line of warnings(planned)) log('warning: ' + line);
-
   let transport = null;
   let status = null;
   let offline = false;
   try {
     if (paused) throw new UserError(describePause(paused), 3);
     transport = options.local ? new LocalTransport() : new ConsoleTransport({ nodePath: config.console.node });
-    status = await transport.status();
+    status = await transport.status({ start: !options.dryRun, log });
   } catch (error) {
     if (!options.dryRun) throw error;
     offline = true;
     log(`${error.message}; showing what a first run would send`);
   }
+  // Only now: a console that is off should cost the caller next to nothing.
+  const planned = plan(config, { local: options.local, log });
+  for (const line of warnings(planned)) log('warning: ' + line);
   if (status?.jobs_active > 0) log(`the console is running ${status.jobs_active} other job(s); times will be worse`);
 
   addDependencies(planned, config, { log });
@@ -341,7 +397,7 @@ export async function run(config, options) {
     };
     const timeoutSeconds = options.timeoutSeconds ?? config.timeoutSeconds;
     const onPc = (files) =>
-      startOnPc(config, { files, args: options.vitestArgs, timeoutSeconds, resultsFile: path.join(cacheDir, `results.pc.${process.pid}.json`) });
+      startOnPc(config, { files, args: options.vitestArgs, timeoutSeconds, waitSeconds: options.waitSeconds ?? 1800, resultsFile: path.join(cacheDir, `results.pc.${process.pid}.json`) });
     if (pcFiles.length) {
       log(`${pcFiles.length} test files run on this PC meanwhile`);
       pcRun = onPc(pcFiles);
@@ -374,6 +430,9 @@ export async function run(config, options) {
     };
     let result = await once();
     if (result.stalled) {
+      // Silence also comes from a console that was turned off: that is
+      // exit code 3, not a run that stops.
+      await transport.status();
       // The application ends the job when the client goes away, and the
       // next connection waits for it to come back.
       if (!inApp && !(await jobEnded(transport, status?.jobs_active ?? 0))) {
@@ -438,7 +497,7 @@ export async function run(config, options) {
       log(title);
       write(pc.output);
       if (pc.timedOut || !pc.results) {
-        log(pc.timedOut ? `no end in ${timeoutSeconds} s on this PC; the run was stopped` : `vitest ended with code ${pc.code} on this PC and left no results`);
+        log(pc.timedOut ? `no end in time on this PC; the run was stopped` : `vitest ended with code ${pc.code} on this PC and left no results`);
         return false;
       }
       report('this PC', pc.results, pc.ms);

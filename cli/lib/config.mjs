@@ -12,7 +12,7 @@ const KNOWN = {
   top: ['name', 'root', 'files', 'exclude', 'defaultExclude', 'vitest', 'dependencies', 'threads', 'timeoutSeconds', 'stallSeconds', 'env', 'pc', 'fastMemoryNs', 'console', '$schema'],
   vitest: ['config', 'root', 'aliasesFrom', 'aliases', 'test', 'args'],
   dependencies: ['add', 'skip', 'keepTypes'],
-  pc: ['files', 'retryFailed', 'command', 'threads'],
+  pc: ['files', 'retryFailed', 'command', 'threads', 'whenAway'],
   console: ['node', 'workDir', 'appThreads'],
 };
 
@@ -54,6 +54,9 @@ export function loadConfig(file) {
   const strings = (value) => Array.isArray(value) && value.length > 0 && value.every((v) => typeof v === 'string');
   if (raw.pc?.command !== undefined && !strings(raw.pc.command)) {
     throw new UserError(`${file}: "pc.command" is a list: the program and its arguments, up to vitest`);
+  }
+  if (raw.pc?.whenAway !== undefined && typeof raw.pc.whenAway !== 'boolean') {
+    throw new UserError(`${file}: "pc.whenAway" is true or false`);
   }
   if (raw.pc?.files !== undefined && !(Array.isArray(raw.pc.files) && raw.pc.files.every((v) => typeof v === 'string'))) {
     throw new UserError(`${file}: "pc.files" is a list of patterns`);
@@ -100,6 +103,7 @@ export function loadConfig(file) {
       files: raw.pc?.files ?? [],
       retryFailed: raw.pc?.retryFailed === true,
       command: raw.pc?.command ?? null,
+      whenAway: raw.pc?.whenAway === true,
       threads: Number.isInteger(raw.pc?.threads) && raw.pc.threads > 0 ? raw.pc.threads : 2,
     },
     fastMemoryNs: raw.fastMemoryNs > 0 ? raw.fastMemoryNs : 400,
