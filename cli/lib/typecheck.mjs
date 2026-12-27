@@ -155,7 +155,7 @@ export async function typecheck({ projects, cwd, args = [], threads = 6, local =
       const once = () => {
         let pending = '';
         rest = '';
-        return transport.node([checker.file, `${remote}/job.json`], {
+        const ended = transport.node([checker.file, `${remote}/job.json`], {
           timeoutSeconds,
           onOutput: (chunk) => {
             const lines = (pending + chunk).split('\n');
@@ -174,6 +174,8 @@ export async function typecheck({ projects, cwd, args = [], threads = 6, local =
             }
           },
         });
+        // A last line without its line break is often the one that says why.
+        return ended.finally(() => (rest += pending));
       };
       const bytes = await send(false);
       log(`${sources.files.length} project files, ${packages.packages} packages; ${(bytes / 1e6).toFixed(1)} MB sent (${seconds(Date.now() - started)})`);
@@ -191,7 +193,7 @@ export async function typecheck({ projects, cwd, args = [], threads = 6, local =
     if (result.timedOut) log(`no end in ${timeoutSeconds} s; the run was stopped`);
     if (missing.length || result.code !== 0) {
       log(`the run ended with code ${result.code}, ${missing.length} of ${checks.length} projects without an answer${rest.trim() ? `:\n${transport.mask(rest.trim())}` : ''}`);
-      return { exitCode: 4, checks };
+      return { exitCode: 4, checks, broke: !result.timedOut && missing.length > 0 };
     }
     // 1 and 2 are tsc's own codes for errors found; anything else is a checker that broke.
     const broken = checks.some((c) => c.code > 2);
@@ -203,14 +205,17 @@ export async function typecheck({ projects, cwd, args = [], threads = 6, local =
 
 /**
  * `typecheck`, and with `pc.whenAway` the same on this PC when the console
- * is not to be had: by `pc.command`, the project's own way to check all of
+ * is not to be had, or the run broke there before every project had its
+ * answer: by `pc.command`, the project's own way to check all of
  * it (it may keep a cache), or the listed projects a few at a time. The
  * command stands for the whole list, so it is not used for a part of it
  * (`whole` false) or with extra options for tsc. `onOutput` takes its output.
  */
 export async function typecheckAnywhere({ pc = {}, whole = true, onOutput, ...options }) {
   try {
-    return await typecheck(options);
+    const outcome = await typecheck(options);
+    if (!outcome.broke || !pc.whenAway || options.local) return outcome;
+    options.log('THE RUN BROKE ON THE CONSOLE; checking all of it on this PC instead');
   } catch (error) {
     if (!pc.whenAway || options.local || !(error instanceof UserError) || error.exitCode !== 3) throw error;
     options.log(`${error.message}; checking on this PC instead`);

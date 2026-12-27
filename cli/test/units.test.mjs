@@ -146,6 +146,33 @@ test('the archive writer and the unpacker agree', async () => {
   assert.deepEqual(listed, ['short.txt', long, 'empty', 'exact/512', 'dir/big.bin']);
 });
 
+test('files of another user: the unpacker replaces them, and leftovers of a run do not stop the next', { skip: process.getuid?.() === 0 }, async () => {
+  const root = tempDir();
+  const archive = path.join(root, 'in.tar.gz');
+  await writeTarGz(archive, [{ name: 'a.txt', data: Buffer.from('new') }]);
+  writeTree(root, { 'out/a.txt': 'old' });
+  // A mode that keeps this user out stands in for the other one.
+  fs.chmodSync(path.join(root, 'out/a.txt'), 0o444);
+  execFileSync(process.execPath, [UNPACK, archive, path.join(root, 'out')]);
+  assert.equal(fs.readFileSync(path.join(root, 'out/a.txt'), 'utf8'), 'new');
+
+  const start = path.join(HERE, '../console/start.cjs');
+  writeTree(root, { 'tmp/closed/x': '', 'tmp/open/x': '', 'entry.mjs': 'console.log("vitest was here")', 'results.json': 'old' });
+  fs.chmodSync(path.join(root, 'tmp/closed'), 0);
+  try {
+    const output = execFileSync(process.execPath, [start, path.join(root, 'entry.mjs'), path.join(root, 'results.json')], {
+      env: { ...process.env, PS5_TMPDIR: path.join(root, 'tmp') },
+      encoding: 'utf8',
+      stdio: 'pipe',
+    });
+    assert.equal(output, 'vitest was here\n');
+    assert.deepEqual(fs.readdirSync(path.join(root, 'tmp')), ['closed']);
+    assert.ok(!fs.existsSync(path.join(root, 'results.json')));
+  } finally {
+    fs.chmodSync(path.join(root, 'tmp/closed'), 0o700);
+  }
+});
+
 test('config: checks, aliases from a tsconfig, generated vitest config', () => {
   const root = tempDir();
   writeTree(root, {

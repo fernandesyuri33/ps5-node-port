@@ -72,6 +72,22 @@ function paxRecords(data) {
 }
 
 /**
+ * Runs `write`, which creates or overwrites the file `full`. A file of
+ * another user that cannot be written is removed first: on the console,
+ * programs of the daemon and ps5-worker's application are two users, and
+ * neither may write over the other's files.
+ */
+function replacing(full, write) {
+  try {
+    return write();
+  } catch (err) {
+    if (err.code !== "EACCES") throw err;
+    fs.unlinkSync(full);
+    return write();
+  }
+}
+
+/**
  * Unpacks `archive` into `destArg` and calls `onDone` with the counts.
  * A bad archive or an unsafe path ends the process with code 1.
  */
@@ -155,7 +171,8 @@ function unpack(archive, destArg, onDone) {
     } else if (type === "0" || type === "7") {
       const full = target(name);
       makeDir(path.dirname(full));
-      fd = fs.openSync(full, "w", (number(block, 100, 8) & 0o777) || 0o644);
+      const fileMode = (number(block, 100, 8) & 0o777) || 0o644;
+      fd = replacing(full, () => fs.openSync(full, "w", fileMode));
       done.files++;
       left = size;
       if (size > 0) {
@@ -168,7 +185,7 @@ function unpack(archive, destArg, onDone) {
       // Hard link to a file earlier in the archive: the same bytes again.
       const full = target(name);
       makeDir(path.dirname(full));
-      fs.copyFileSync(target(link), full);
+      replacing(full, () => fs.copyFileSync(target(link), full));
       done.hardLinksCopied++;
     } else {
       // Symbolic link, device, pipe: not created.

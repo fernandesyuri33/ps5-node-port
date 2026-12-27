@@ -227,26 +227,37 @@ async function jobEnded(transport, jobsBefore) {
   return false;
 }
 
-/** Exit code 3: the console is off, paused, busy, slow, or was lost on the way. */
-const isAway = (error) => error instanceof UserError && error.exitCode === 3;
-
 /**
  * Runs the tests on the console; with "pc.whenAway", on this PC when the
- * console is not to be had, so the caller gets one answer either way.
+ * console is not to be had (exit code 3: off, paused, busy, slow, lost on
+ * the way) or when the run broke there and left no results, so the caller
+ * gets one answer either way. A run that broke is told apart in the
+ * output: it is something to look at.
  */
-export async function run(config, options) {
-  if (!config.pc.whenAway || options.local || options.dryRun || options.syncOnly) return runThere(config, options);
+export async function run(config, options, there = runThere) {
+  if (!config.pc.whenAway || options.local || options.dryRun || options.syncOnly) return there(config, options);
+  let broke;
   try {
-    return await runThere(config, options);
+    const outcome = await there(config, options);
+    if (!outcome.broke) return outcome;
+    broke = outcome.broke;
   } catch (error) {
-    if (!isAway(error)) throw error;
-    options.log(`${error.message}; running on this PC instead`);
-    return runHere(config, options, error.message);
+    if (!(error instanceof UserError)) throw error;
+    if (error.exitCode === 3) {
+      options.log(`${error.message}; running on this PC instead`);
+      return runHere(config, options, `it ran on this PC: ${error.message}`);
+    }
+    // 4: the files did not get there.
+    if (error.exitCode !== 4) throw error;
+    options.log(error.message);
+    broke = error.message.split('\n')[0].replace(/:$/, '');
   }
+  options.log('THE RUN BROKE ON THE CONSOLE; running all of it on this PC instead');
+  return runHere(config, options, `the run broke on the console, so it ran on this PC: ${broke}`);
 }
 
 /** The whole run on this PC, in the project itself, with its own vitest. */
-async function runHere(config, options, reason) {
+async function runHere(config, options, note) {
   const { log } = options;
   const write = options.write ?? ((text) => process.stdout.write(text));
   const timeoutSeconds = options.timeoutSeconds ?? config.timeoutSeconds;
@@ -254,7 +265,7 @@ async function runHere(config, options, reason) {
   const cacheDir = cacheDirFor(config.name);
   const resultsFile = options.json ? path.resolve(options.json) : path.join(cacheDir, 'results.json');
   fs.mkdirSync(cacheDir, { recursive: true });
-  const outcome = { results: null, notes: [`it ran on this PC: ${reason}`], where: 'this PC' };
+  const outcome = { results: null, notes: [note], where: 'this PC' };
   let unhandled = false;
   const pc = await startOnPc(config, {
     args: options.vitestArgs ?? [],
@@ -287,8 +298,9 @@ async function runHere(config, options, reason) {
  * Runs the tests. Returns `{ exitCode, results }`; exit codes as in the
  * README: 0 passed, 1 tests failed, 3 console unavailable, 4 the run
  * itself failed. For the summary it also returns `clean`, `onlyThere`,
- * `notes`, `where` and `resultsFile` (see summary.mjs). `options.write`
- * takes vitest's output; default: standard output.
+ * `notes`, `where` and `resultsFile` (see summary.mjs), and `broke`, the
+ * reason, when the run left no results for a cause that is not the
+ * caller's (a time limit is). `options.write` takes vitest's output; default: standard output.
  */
 async function runThere(config, options) {
   const log = options.log;
@@ -391,7 +403,10 @@ async function runThere(config, options) {
     const env = {
       ...BUNDLER_ENV,
       ...(color ? { FORCE_COLOR: '1' } : { NO_COLOR: '1' }),
-      PS5_TMPDIR: state('tmp'),
+      // The daemon's programs and the application are two users on the
+      // console, and a test's private directory (mode 0700) is closed to
+      // the other one.
+      PS5_TMPDIR: state(inApp || options.local ? 'tmp' : 'tmp-daemon'),
       PS5_VITEST_BEAT_MS: String(BEAT_MS),
       ...config.env,
     };
@@ -437,14 +452,14 @@ async function runThere(config, options) {
       // next connection waits for it to come back.
       if (!inApp && !(await jobEnded(transport, status?.jobs_active ?? 0))) {
         log(`${where} still has the job that was ended; not trying again`);
-        return { exitCode: 4, results: null };
+        return { exitCode: 4, results: null, broke: 'it stopped making progress, and the job could not be ended' };
       }
       log('starting it again, once; the output above does not count');
       notes.push(`the run on ${where} stopped making progress and was started again`);
       result = await once();
       if (result.stalled) {
         log(`stopped twice: run these tests on the PC, or raise "stallSeconds" (${config.stallSeconds}) if they are only slow`);
-        return { exitCode: 4, results: null };
+        return { exitCode: 4, results: null, broke: 'it stopped making progress twice' };
       }
     }
 
@@ -475,7 +490,8 @@ async function runThere(config, options) {
     if (!results && result.code === 0 && pcFiles.length) results = { success: true, testResults: [] };
     if (!results) {
       log(`vitest ended with code ${result.code} on ${where} and left no results${result.note ? `: ${result.note}` : ''}`);
-      return { exitCode: result.code === 1 ? 1 : 4, results: null };
+      // Not 1, whatever vitest said: failed tests, and no tests found, leave results.
+      return { exitCode: 4, results: null, broke: `vitest ended with code ${result.code} and left no results` };
     }
     const report = (place, r, ms) => {
       const { files, tests } = countResults(r);

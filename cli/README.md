@@ -95,7 +95,7 @@ The command, when given, comes first, before the options. Anything else goes to 
 | 1 | Tests failed |
 | 2 | Wrong usage or configuration |
 | 3 | The console is unavailable: off, no daemon, no Node binary, `PS5_WORKER` not set, paused with `ps5-vitest pause`, busy with another run for longer than `--wait`, or slow with `--if-fast` |
-| 4 | The run itself failed, hit its time limit, or stopped making progress twice |
+| 4 | The run itself failed (also when vitest ended with 1 and left no results), hit its time limit, or stopped making progress twice |
 
 A caller that wants to fall back to the PC does it on 3: `ps5-vitest "$@"; [ $? -eq 3 ] && vitest run "$@"`. Or the tool does it: see `pc.whenAway` below.
 
@@ -148,7 +148,7 @@ It is made from vitest's JSON results by fixed rules: each failed test with its 
 | `pc.retryFailed` | `true` runs a test file that failed on the console again on the PC, whose answer counts. Default: `false` |
 | `pc.command` | The program and its first arguments, up to vitest, for the files on the PC; started in `vitest.root`. Default: the project's vitest with this Node |
 | `pc.threads` | Test workers on the PC, for `pc.files` and second tries. Default: 2 |
-| `pc.whenAway` | `true`: when the console is unavailable, the whole run happens on the PC instead of ending with exit code 3 (see below) |
+| `pc.whenAway` | `true`: when the console is unavailable, the whole run happens on the PC instead of ending with exit code 3, and so does a run that broke on the console and left no results (see below) |
 | `fastMemoryNs` | The limit `--if-fast` uses, in nanoseconds per memory read. Default: 400 (measured: about 160 fast, 580 slow) |
 | `console.node`, `console.workDir` | Where the Node binary and the work directories are on the console. Defaults: `/data/ps5-node/node`, `/data/ps5-node/work` |
 | `console.appThreads` | Test threads when the run goes to the application. Default: 8 |
@@ -201,7 +201,9 @@ The exit code is 0 only when every file passed, on one side or the other. The JS
 
 A console is not always on. With `"pc": { "whenAway": true }` the caller does not have to care: whatever would end with exit code 3 (off, paused, busy for too long, slow with `--if-fast`, turned off in the middle of a run) runs on the PC instead, all of it, and the exit code, the summary and the JSON results are those of that run. The output says that it ran on the PC, and why.
 
-That run happens in the project itself, started by `pc.command`, with the filters and options of the command line, the patterns of `vitest.test.exclude` left out, and as many test workers as the project's own vitest config sets. When `pc.command` first waits in a queue of the project, `--wait` is added to the time limit for it. Exit code 4 stays what it is: a run that broke on the console is something to look at. `sync` and `--dry-run` never fall back.
+The same goes for a run that broke on the console and left no results: vitest did not start or ended half-way, the files could not be put in place, or it stopped making progress twice. The output and the summary then say `the run broke on the console`: the answer is good, but the cause is worth a look.
+
+That run happens in the project itself, started by `pc.command`, with the filters and options of the command line, the patterns of `vitest.test.exclude` left out, and as many test workers as the project's own vitest config sets. When `pc.command` first waits in a queue of the project, `--wait` is added to the time limit for it. Exit code 4 is left for a run that hit its time limit, or that broke after it had results or on the PC too. `sync` and `--dry-run` never fall back.
 
 Trying costs next to nothing, so nothing is remembered and nobody has to say that the console is back: a console in rest mode refuses the connection at once, and one that does not answer at all is given up after 2.5 s.
 
@@ -242,7 +244,7 @@ A list for `-c`, which can live outside the project:
 "pc": { "whenAway": true, "command": ["npm", "run", "typecheck"], "threads": 3 }
 ```
 
-With `whenAway` the check runs on the PC instead of ending with exit code 3. `command`, started in `root`, is the project's own way to check the whole list, which may keep a cache; its exit code 0 is a pass and any other is a failure. Without it, for a part of the list (`-p`), and with extra `tsc` options, the tool checks the projects itself as `--local` does, `threads` at a time (default: 3).
+With `whenAway` the check runs on the PC instead of ending with exit code 3, and also when the run broke on the console before every project had its answer. `command`, started in `root`, is the project's own way to check the whole list, which may keep a cache; its exit code 0 is a pass and any other is a failure. Without it, for a part of the list (`-p`), and with extra `tsc` options, the tool checks the projects itself as `--local` does, `threads` at a time (default: 3).
 
 | Option | Meaning |
 | --- | --- |
@@ -281,7 +283,9 @@ This is repeated only when the list of packages or a version changes. Type decla
 
 **The run.** vitest is started on the console with `--pool=threads` (the console starts no child processes), one thread for the bundler, and a preload that gives `os.tmpdir()` a directory that exists (the console has no `/tmp`, and Node there ignores `TMPDIR`) and `os.homedir()` an empty one (it has no home directory, and libraries that look for their settings there would fail). The output is passed on with the console's paths replaced by the PC's; the console's address is never printed.
 
-**A run that stops.** Once in a while a run on the console stops half-way and never ends; the cause is not known yet. So the process there reports every five seconds, from a thread of its own, how many tests and files have started or ended, whether the main thread answers, how much processor time was used, which test files are not finished and which modules vite still owes. The tool takes those lines out of the output. When nothing has moved for `stallSeconds`, or for 15 seconds longer than the longest time limit of a test in the run, it ends the run, prints what it knows, and starts it again once. The files on the PC go on meanwhile. If the second try stops too, the exit code is 4. `--timeout` applies to each try. Each stop is also added to `stalls.jsonl` in the cache directory.
+**Two users.** On the console, programs of the daemon and ps5-worker's application are two different users, and neither can open the other's private directories (`mkdtemp` makes those) or write over its files. So each has a directory of its own for `os.tmpdir()`, `.ps5-vitest/tmp-daemon` and `.ps5-vitest/tmp`, emptied at the start of a run; something in it that cannot be removed is named in the output and does not stop the run. The unpacker removes a file it may not write over, and creates it again.
+
+**A run that stops.** Once in a while a run on the console stops half-way and never ends; the cause is not known yet. So the process there reports every five seconds, from a thread of its own, how many tests and files have started or ended, whether the main thread answers, how much processor time was used, which test files are not finished and which modules vite still owes. The tool takes those lines out of the output. When nothing has moved for `stallSeconds`, or for 15 seconds longer than the longest time limit of a test in the run, it ends the run, prints what it knows, and starts it again once. The files on the PC go on meanwhile. If the second try stops too, the exit code is 4, or with `pc.whenAway` the run goes on on the PC. `--timeout` applies to each try. Each stop is also added to `stalls.jsonl` in the cache directory.
 
 **One run at a time.** A lock file in the cache directory makes a second `ps5-vitest` on the same PC wait for the first. Two test runs on the console at once make both slow.
 

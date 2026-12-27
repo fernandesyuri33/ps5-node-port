@@ -10,7 +10,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { loadConfig } from '../lib/config.mjs';
 import { knock, startDaemon } from '../lib/reach.mjs';
+import { run } from '../lib/run.mjs';
+import { UserError } from '../lib/util.mjs';
 
 const HOST = '127.0.0.1';
 const temporary = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ps5-reach-test-')));
@@ -130,6 +133,50 @@ test('ps5-vitest: off or paused is exit code 3, and with "pc.whenAway" a run on 
   assert.match(bad.output, /^Note: it ran on this PC: the console is paused .*a game/m);
 });
 
+test('a run that broke on the console and left no results goes on, on the PC, and says so', async () => {
+  const project = temporary();
+  const before = process.env.PS5_VITEST_CACHE;
+  process.env.PS5_VITEST_CACHE = temporary();
+  try {
+    write(project, {
+      'a.ts': '',
+      'fake.mjs': `
+        import fs from 'node:fs';
+        fs.writeFileSync(process.argv.find((a) => a.startsWith('--outputFile.json=')).slice(18),
+          JSON.stringify({ testResults: [{ name: process.cwd() + '/x.test.ts', status: 'passed', assertionResults: [{ status: 'passed', fullName: 'x' }] }] }));
+      `,
+    });
+    const go = async (whenAway, there) => {
+      write(project, { 'ps5-vitest.config.json': { name: 'broke', files: ['a.ts'], pc: { whenAway, command: [process.execPath, 'fake.mjs'] } } });
+      const lines = [];
+      const config = loadConfig(path.join(project, 'ps5-vitest.config.json'));
+      const outcome = await run(config, { log: (l) => lines.push(l), write: () => {}, vitestArgs: [] }, there);
+      return { outcome, lines };
+    };
+    const broke = async () => ({ exitCode: 4, results: null, broke: 'vitest ended with code 1 and left no results' });
+
+    const left = await go(true, broke);
+    assert.equal(left.outcome.exitCode, 0);
+    assert.equal(left.outcome.results.testResults.length, 1);
+    assert.deepEqual(left.outcome.notes, ['the run broke on the console, so it ran on this PC: vitest ended with code 1 and left no results']);
+    assert.ok(left.lines.some((l) => /BROKE ON THE CONSOLE/.test(l)));
+
+    const unsent = await go(true, async () => {
+      throw new UserError('unpacking failed where the tests run (exit code 1):\nEACCES', 4);
+    });
+    assert.equal(unsent.outcome.exitCode, 0);
+    assert.match(unsent.outcome.notes[0], /so it ran on this PC: unpacking failed where the tests run \(exit code 1\)$/);
+
+    // Without "whenAway", at a time limit, and for wrong usage nothing runs on the PC.
+    assert.equal((await go(false, broke)).outcome.exitCode, 4);
+    assert.equal((await go(true, async () => ({ exitCode: 4, results: null }))).outcome.exitCode, 4);
+    await assert.rejects(go(true, async () => { throw new UserError('wrong'); }), (e) => e.exitCode === 2);
+  } finally {
+    if (before === undefined) delete process.env.PS5_VITEST_CACHE;
+    else process.env.PS5_VITEST_CACHE = before;
+  }
+});
+
 test('ps5-tsc: with "pc.whenAway", when the console is off and when it goes away half-way', async () => {
   const root = temporary();
   const checker = 'exports.sys = {}; exports.executeCommandLine = (sys) => { sys.write("checked " + sys.getCurrentDirectory() + "\\n"); sys.exit(0); };';
@@ -169,6 +216,15 @@ test('ps5-tsc: with "pc.whenAway", when the console is off and when it goes away
   assert.equal(lost.code, 0, lost.output);
   assert.match(lost.output, /lost .* during the run.*; checking on this PC instead/);
   assert.match(lost.output, new RegExp(`checked ${root}/b\n`));
-  daemon.close();
   app.close();
+
+  // The checker ends before any project has its answer.
+  const broken = await listen((socket) => socket.once('data', () => socket.end('no memory\n\x1eps5-exit 1\n')));
+  const env = { ...base, PS5_VITEST_CACHE: temporary(), PS5D_PORT: String(daemon.address().port), PS5_APP_PORT: String(broken.address().port) };
+  const broke = await command('ps5-tsc', ['-c', 'away.json', '-p', 'b'], root, env);
+  assert.equal(broke.code, 0, broke.output);
+  assert.match(broke.output, /no memory[^]*THE RUN BROKE ON THE CONSOLE; checking all of it on this PC instead/);
+  assert.equal((await command('ps5-tsc', ['-c', 'plain.json', '-p', 'b'], root, env)).code, 4);
+  daemon.close();
+  broken.close();
 });
